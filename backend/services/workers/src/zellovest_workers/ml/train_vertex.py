@@ -528,7 +528,6 @@ def train_challenger(
     frame: pd.DataFrame, *, random_state: int = 47, return_artifacts: Literal[False] = False,
 ) -> tuple[Any, CalibrationParameters, TrainingMetrics, dict[str, Any]]:
     """Train and return a model, calibration, metrics, and hyperparameters."""
-    ...
 
 
 @overload
@@ -536,7 +535,6 @@ def train_challenger(
     frame: pd.DataFrame, *, random_state: int = 47, return_artifacts: Literal[True],
 ) -> tuple[Any, CalibrationParameters, TrainingMetrics, dict[str, Any], dict[str, Any]]:
     """Also return the training frame and calibrated holdout probabilities."""
-    ...
 
 
 def train_challenger(
