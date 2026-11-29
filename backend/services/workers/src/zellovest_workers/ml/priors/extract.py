@@ -94,11 +94,12 @@ DEPARTMENT_ALIASES: dict[str, str] = {
 
 @dataclass(frozen=True, slots=True)
 class SourceSpec:
-    """Expected columns for one upstream file."""
+    """Canonical columns and accepted source-header aliases for an input file."""
 
     name: str
     required: tuple[str, ...]
     optional: tuple[str, ...] = ()
+    aliases: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 HR_SPEC = SourceSpec(
@@ -110,6 +111,11 @@ CHURN_SPEC = SourceSpec(
     name="churn",
     required=("last_login_days", "usage_frequency", "churn"),
     optional=("support_tickets", "total_spent", "monthly_charges"),
+    aliases=(
+        ("last_login_days", ("last_login_days_ago",)),
+        ("usage_frequency", ("number_of_logins_per_month",)),
+        ("support_tickets", ("number_of_support_tickets",)),
+    ),
 )
 SUBSCRIPTION_SPEC = SourceSpec(
     name="subscriptions",
@@ -134,7 +140,7 @@ def canonical_department(value: Any) -> str | None:
 
 
 def resolve_columns(frame: pd.DataFrame, spec: SourceSpec) -> dict[str, str]:
-    """Resolve required columns case-insensitively, failing loudly on a mismatch.
+    """Resolve canonical names and aliases case-insensitively.
 
     Args:
         frame: Loaded upstream dataset.
@@ -147,10 +153,18 @@ def resolve_columns(frame: pd.DataFrame, spec: SourceSpec) -> dict[str, str]:
         ColumnMismatchError: When any required column is absent.
     """
     lookup = {str(column).strip().casefold(): str(column) for column in frame.columns}
+    aliases = dict(spec.aliases)
     resolved: dict[str, str] = {}
     missing: list[str] = []
     for expected in (*spec.required, *spec.optional):
-        actual = lookup.get(expected.casefold())
+        actual = next(
+            (
+                lookup[candidate.casefold()]
+                for candidate in (expected, *aliases.get(expected, ()))
+                if candidate.casefold() in lookup
+            ),
+            None,
+        )
         if actual is not None:
             resolved[expected] = actual
         elif expected in spec.required:
