@@ -1,27 +1,28 @@
 """Vertex AI training entry point for calibrated LightGBM seat retention.
 
-The module reads the Gold feature table through BigQuery's Storage Read API,
-performs leakage-free renewal-cohort splitting, tunes a LightGBM classifier with
-early stopping, calibrates probabilities with Platt scaling, enforces
-calibration/slice/financial champion-challenger gates, emits drift baseline
-statistics, and promotes approved artifacts to versioned and ``latest`` GCS
-prefixes.
+This module owns the training primitives: leakage-free renewal-cohort splitting,
+LightGBM tuning with early stopping, Platt calibration, calibration/slice/financial
+champion-challenger gates, drift baseline statistics, and promotion of approved
+artifacts to versioned and ``latest`` GCS prefixes.
+
+The training frame is no longer read from BigQuery. It is produced by the
+synthetic pipeline (:mod:`zellovest_workers.ml.pipeline`) from a validated prior
+bundle, so every model carries the SHA-256 of the priors that generated its data.
 """
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import math
 import os
-import re
 import tempfile
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast, overload
 
 import numpy as np
 import pandas as pd
@@ -78,14 +79,6 @@ class ModelRejectedError(RuntimeError):
     """Raised when a challenger fails a mandatory production quality gate."""
 
 
-def _vertex_run_id(model_version: str) -> str:
-    """Normalize a model version into a Vertex-compatible run resource ID."""
-    run_id = re.sub(r"[^a-z0-9-]+", "-", model_version.lower()).strip("-")
-    if not run_id or not run_id[0].isalnum():
-        run_id = f"run-{run_id}"
-    return run_id[:128].rstrip("-")
-
-
 @dataclass(frozen=True, slots=True)
 class CalibrationParameters:
     """Platt-scaling coefficients applied to model probability logits."""
@@ -111,6 +104,7 @@ class TrainingMetrics:
     financial_savings_rate: float | None = None
     backtest_cohorts: int = 0
     slice_metrics: dict[str, dict[str, float]] = field(default_factory=dict)
+    no_skill_brier: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,10 +114,12 @@ class TrainingConfig:
     project_id: str
     region: str
     ml_bucket: str
-    feature_table: str
-    tenant_id: str = ""
-    brier_score_limit: float = 0.05
-    ece_limit: float = 0.06
+    dataset_id: str = "benchmark-v1"
+    raw_bucket: str = ""
+    priors_prefix: str = "ml/priors"
+    dataset_prefix: str = "ml/datasets"
+    brier_score_limit: float = 0.25
+    ece_limit: float = 0.10
     min_roc_auc: float = 0.65
     experiment_name: str = "seat-retention-training"
     random_state: int = 47
@@ -133,53 +129,26 @@ class TrainingConfig:
         """Load GCP and model settings from ``backend/.env`` and the process env."""
         settings = MLRuntimeSettings()
         project_id = settings.google_cloud_project.strip()
-        synthetic = settings.seat_synthetic_mode
-        ml_bucket = (settings.gcs_ml_synth if synthetic else settings.gcs_ml_bucket).strip()
+        ml_bucket = settings.gcs_ml_bucket.strip()
         if not project_id:
             raise ValueError("GOOGLE_CLOUD_PROJECT is required for model training")
         if not ml_bucket:
-            raise ValueError(
-                "GCS_ML_SYNTH is required for synthetic training"
-                if synthetic else "GCS_ML_BUCKET is required for model training"
-            )
-        feature_table = (
-            f"{project_id}.{settings.bigquery_gold_dataset}.{settings.bigquery_seat_features_table}"
-        )
+            raise ValueError("GCS_ML_BUCKET is required for model training")
+        resolved_ml = ml_bucket.removeprefix("gs://").rstrip("/")
+        raw_bucket = (settings.gcs_raw_bucket or resolved_ml).removeprefix("gs://").rstrip("/")
         return cls(
             project_id=project_id,
             region=settings.vertex_ai_region,
-            ml_bucket=ml_bucket.removeprefix("gs://").rstrip("/"),
-            feature_table=feature_table,
-            brier_score_limit=float(os.getenv("SEAT_MODEL_BRIER_LIMIT", "0.05")),
-            ece_limit=float(os.getenv("SEAT_MODEL_ECE_LIMIT", "0.06")),
+            ml_bucket=resolved_ml,
+            dataset_id=settings.seat_dataset_id,
+            raw_bucket=raw_bucket,
+            priors_prefix=settings.ml_priors_prefix.strip("/") or "ml/priors",
+            dataset_prefix=settings.ml_dataset_prefix.strip("/") or "ml/datasets",
+            brier_score_limit=float(os.getenv("SEAT_MODEL_BRIER_LIMIT", "0.25")),
+            ece_limit=float(os.getenv("SEAT_MODEL_ECE_LIMIT", "0.10")),
             min_roc_auc=float(os.getenv("SEAT_MODEL_MIN_AUC", "0.65")),
             experiment_name=os.getenv("VERTEX_SEAT_EXPERIMENT", "seat-retention-training"),
         )
-
-
-def load_training_frame(config: TrainingConfig) -> pd.DataFrame:
-    """Read labeled features and cohort metadata via the BigQuery Storage Read API."""
-    from google.cloud import bigquery
-
-    client = bigquery.Client(project=config.project_id)
-    selected = list(dict.fromkeys([*FEATURE_COLUMNS, TARGET_COLUMN, *METADATA_COLUMNS]))
-    columns = ", ".join(selected)
-    query = f"""
-        SELECT {columns}
-        FROM `{config.feature_table}`
-        WHERE {TARGET_COLUMN} IS NOT NULL
-          AND (@tenant_id = '' OR tenant_id = @tenant_id)
-    """
-    logger.info("seat_training_bigquery_read_started", table=config.feature_table)
-    job_config = bigquery.QueryJobConfig(query_parameters=[
-        bigquery.ScalarQueryParameter("tenant_id", "STRING", config.tenant_id)
-    ])
-    frame = client.query(query, job_config=job_config).to_dataframe(
-        create_bqstorage_client=True,
-        progress_bar_type=None,
-    )
-    logger.info("seat_training_bigquery_read_completed", rows=len(frame))
-    return frame
 
 
 def _validate_frame(frame: pd.DataFrame) -> pd.DataFrame:
@@ -197,9 +166,10 @@ def _validate_frame(frame: pd.DataFrame) -> pd.DataFrame:
         [np.inf, -np.inf], np.nan
     )
     cleaned[list(FEATURE_COLUMNS)] = cleaned[list(FEATURE_COLUMNS)].fillna(0.0)
-    cleaned[TARGET_COLUMN] = pd.to_numeric(cleaned[TARGET_COLUMN], errors="raise").astype(int)
-    if not set(cleaned[TARGET_COLUMN].unique()).issubset({0, 1}):
+    target = pd.to_numeric(cleaned[TARGET_COLUMN], errors="raise")
+    if not target.isin([0, 1]).all():
         raise ValueError("retained_label must contain only 0 and 1")
+    cleaned[TARGET_COLUMN] = target.astype(int)
     if cleaned[TARGET_COLUMN].nunique() != 2:
         raise ValueError("training data must contain both retained and churned examples")
     return cleaned
@@ -208,8 +178,7 @@ def _validate_frame(frame: pd.DataFrame) -> pd.DataFrame:
 def _valid_partitions(partitions: tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]) -> bool:
     """Verify every partition has enough rows and both target classes."""
     return all(
-        len(partition) >= 2 and partition[TARGET_COLUMN].nunique() == 2
-        for partition in partitions
+        len(partition) >= 2 and partition[TARGET_COLUMN].nunique() == 2 for partition in partitions
     )
 
 
@@ -235,9 +204,7 @@ def _split_frame(
             total = len(ordered)
             cumulative = np.arange(1, total + 1) / float(total)
             date_last_fraction = (
-                ordered.assign(_cum=cumulative)
-                .groupby("_renewal_dt", sort=True)["_cum"]
-                .max()
+                ordered.assign(_cum=cumulative).groupby("_renewal_dt", sort=True)["_cum"].max()
             )
             train_cutoff = date_last_fraction[date_last_fraction <= 0.72].index.max()
             if pd.isna(train_cutoff):
@@ -248,9 +215,7 @@ def _split_frame(
             val_cutoff = (
                 val_candidates.max()
                 if len(val_candidates) > 0
-                else unique_dates[
-                    min(len(unique_dates) - 2, max(1, int(len(unique_dates) * 0.8)))
-                ]
+                else unique_dates[min(len(unique_dates) - 2, max(1, int(len(unique_dates) * 0.8)))]
             )
             train_part = ordered[ordered["_renewal_dt"] <= train_cutoff].drop(
                 columns=["_renewal_dt"]
@@ -487,6 +452,7 @@ def _evaluate(
         if test_frame is not None
         else (None, 0)
     )
+    positive_rate = float(np.mean(labels))
     return TrainingMetrics(
         roc_auc=float(roc_auc_score(labels, probabilities)),
         log_loss=float(log_loss(labels, probabilities, labels=[0, 1])),
@@ -500,6 +466,7 @@ def _evaluate(
         financial_savings_rate=savings_rate,
         backtest_cohorts=backtest_cohorts,
         slice_metrics=slice_metrics,
+        no_skill_brier=float(positive_rate * (1.0 - positive_rate)),
     )
 
 
@@ -513,8 +480,10 @@ def compute_baseline_stats(
     """Build numeric feature histograms and score baselines for drift monitoring."""
     feature_stats: dict[str, dict[str, Any]] = {}
     for column in FEATURE_COLUMNS:
-        series = pd.to_numeric(train_frame[column], errors="coerce").fillna(0.0).to_numpy(
-            dtype=np.float64
+        series = (
+            pd.to_numeric(train_frame[column], errors="coerce")
+            .fillna(0.0)
+            .to_numpy(dtype=np.float64)
         )
         quantiles = np.quantile(series, np.linspace(0.0, 1.0, bins + 1))
         edges = np.unique(quantiles)
@@ -552,6 +521,22 @@ def compute_baseline_stats(
             "proportions": [round(float(p), 6) for p in score_props],
         },
     }
+
+
+@overload
+def train_challenger(
+    frame: pd.DataFrame, *, random_state: int = 47, return_artifacts: Literal[False] = False,
+) -> tuple[Any, CalibrationParameters, TrainingMetrics, dict[str, Any]]:
+    """Train and return a model, calibration, metrics, and hyperparameters."""
+    ...
+
+
+@overload
+def train_challenger(
+    frame: pd.DataFrame, *, random_state: int = 47, return_artifacts: Literal[True],
+) -> tuple[Any, CalibrationParameters, TrainingMetrics, dict[str, Any], dict[str, Any]]:
+    """Also return the training frame and calibrated holdout probabilities."""
+    ...
 
 
 def train_challenger(
@@ -593,6 +578,8 @@ def train_challenger(
             n_jobs=-1,
             verbosity=-1,
             bagging_freq=1,
+            deterministic=True,
+            force_col_wise=True,
             **parameters,
         )
         model.fit(
@@ -667,19 +654,39 @@ def validate_challenger(
     metrics: TrainingMetrics,
     baseline: Mapping[str, Any] | None,
     *,
-    brier_score_limit: float = 0.05,
-    ece_limit: float = 0.08,
+    brier_score_limit: float = 0.25,
+    ece_limit: float = 0.10,
     min_roc_auc: float = 0.65,
+    min_brier_skill: float = 0.15,
     require_positive_backtest: bool = False,
 ) -> None:
-    """Reject a poorly calibrated, AUC-weak, slice-broken, or F1-regressing challenger."""
+    """Reject a poorly calibrated, AUC-weak, slice-broken, or F1-regressing challenger.
+
+    ``brier_score_limit`` is a coarse sanity ceiling. The binding check is
+    ``min_brier_skill``: the challenger must beat the no-skill baseline implied by
+    the test-set positive rate by at least that fraction. A relative gate is used
+    because an absolute Brier threshold is meaningless without knowing the base
+    rate — 0.17 is excellent at a 70% positive rate and catastrophic at 5%.
+    """
     failures: list[str] = []
+    if not all(math.isfinite(value) for value in (
+        metrics.roc_auc, metrics.brier_score, metrics.ece, metrics.f1, metrics.log_loss,
+    )):
+        raise ModelRejectedError("quality metrics must be finite")
     if metrics.brier_score > brier_score_limit:
         failures.append(f"Brier score {metrics.brier_score:.6f} exceeds {brier_score_limit:.6f}")
     if metrics.ece > ece_limit:
         failures.append(f"ECE {metrics.ece:.6f} exceeds {ece_limit:.6f}")
     if metrics.roc_auc < min_roc_auc:
         failures.append(f"ROC-AUC {metrics.roc_auc:.6f} is below {min_roc_auc:.6f}")
+    if metrics.no_skill_brier > 0.0:
+        required_brier = metrics.no_skill_brier * (1.0 - min_brier_skill)
+        if metrics.brier_score > required_brier:
+            failures.append(
+                f"Brier score {metrics.brier_score:.6f} shows less than "
+                f"{min_brier_skill:.0%} skill over the no-skill baseline "
+                f"{metrics.no_skill_brier:.6f}"
+            )
 
     for slice_name, slice_vals in metrics.slice_metrics.items():
         slice_auc = float(slice_vals.get("roc_auc", 1.0))
@@ -744,36 +751,31 @@ def _log_vertex_experiment(
     hyperparameters: Mapping[str, Any],
 ) -> None:
     """Log training parameters and evaluation metrics to Vertex Experiments."""
-    from google.cloud import aiplatform
+    from zellovest_workers.ml.experiments import log_run
 
-    aiplatform.init(
-        project=config.project_id,
-        location=config.region,
+    metric_payload: dict[str, float] = {
+        "roc_auc": metrics.roc_auc,
+        "log_loss": metrics.log_loss,
+        "brier_score": metrics.brier_score,
+        "f1": metrics.f1,
+        "ece": metrics.ece,
+    }
+    if metrics.financial_savings_rate is not None:
+        metric_payload["financial_savings_rate"] = metrics.financial_savings_rate
+
+    log_run(
+        project_id=config.project_id,
+        region=config.region,
         staging_bucket=f"gs://{config.ml_bucket}",
         experiment=config.experiment_name,
+        run_name=version,
+        parameters={
+            **hyperparameters,
+            "artifact_uri": artifact_uri,
+            "dataset_id": config.dataset_id,
+        },
+        metrics=metric_payload,
     )
-    with aiplatform.start_run(run=_vertex_run_id(version)) as run:
-        run.log_params(
-            {
-                key: json.dumps(value) if isinstance(value, (list, dict)) else value
-                for key, value in {
-                    **hyperparameters,
-                    "feature_table": config.feature_table,
-                    "tenant_id": config.tenant_id,
-                    "artifact_uri": artifact_uri,
-                }.items()
-            }
-        )
-        metric_payload: dict[str, float] = {
-            "roc_auc": metrics.roc_auc,
-            "log_loss": metrics.log_loss,
-            "brier_score": metrics.brier_score,
-            "f1": metrics.f1,
-            "ece": metrics.ece,
-        }
-        if metrics.financial_savings_rate is not None:
-            metric_payload["financial_savings_rate"] = metrics.financial_savings_rate
-        run.log_metrics(metric_payload)
 
 
 def promote_model_version(config: TrainingConfig, version: str) -> dict[str, str]:
@@ -794,7 +796,9 @@ def promote_model_version(config: TrainingConfig, version: str) -> dict[str, str
         if not source_blob.exists():
             if name in ("baseline_stats.json", "feature_schema.json"):
                 continue
-            raise FileNotFoundError(f"Missing required artifact gs://{config.ml_bucket}/{version_prefix}/{name}")
+            raise FileNotFoundError(
+                f"Missing required artifact gs://{config.ml_bucket}/{version_prefix}/{name}"
+            )
         bucket.copy_blob(source_blob, bucket, f"models/latest/{name}")
         promoted.append(name)
 
@@ -808,18 +812,41 @@ def promote_model_version(config: TrainingConfig, version: str) -> dict[str, str
 
 
 def train_and_publish(
-    config: TrainingConfig | None = None,
+    frame: pd.DataFrame,
     *,
+    config: TrainingConfig,
+    priors_sha256: str,
+    priors_kind: str,
+    dataset_manifest: Mapping[str, Any] | None = None,
     shadow_only: bool = False,
 ) -> dict[str, Any]:
-    """Train, gate, version, log lineage, and promote a model artifact to GCS."""
-    resolved = config or TrainingConfig.from_environment()
-    version = f"v_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
-    baseline = load_production_metrics(resolved)
-    frame = load_training_frame(resolved)
+    """Train, gate, version, log lineage, and promote a model artifact to GCS.
+
+    Args:
+        frame: Labelled feature frame produced by the synthetic pipeline.
+        config: Cloud locations and quality limits.
+        priors_sha256: Digest of the prior bundle that generated ``frame``.
+        priors_kind: ``bootstrap_defaults`` or ``measured``.
+        dataset_manifest: Object-store manifest for the generated dataset.
+        shadow_only: Publish a versioned challenger without updating ``latest``.
+
+    Returns:
+        A summary describing the published model, metrics, and lineage.
+    """
+    version = f"v_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+    baseline = load_production_metrics(config)
+    # Stored champion scores from a different simulated population are not a
+    # comparable benchmark. Absolute gates still apply to the new holdout.
+    manifest_sha = (dataset_manifest or {}).get("manifest_sha256")
+    if baseline and (
+        not manifest_sha
+        or baseline.get("dataset_manifest", {}).get("manifest_sha256") != manifest_sha
+    ):
+        logger.info("champion_score_comparison_skipped", reason="different_dataset")
+        baseline = None
     trained = train_challenger(
         frame,
-        random_state=resolved.random_state,
+        random_state=config.random_state,
         return_artifacts=True,
     )
     booster, calibration, metrics, hyperparameters, extras = cast(
@@ -829,9 +856,9 @@ def train_and_publish(
     validate_challenger(
         metrics,
         baseline,
-        brier_score_limit=resolved.brier_score_limit,
-        ece_limit=resolved.ece_limit,
-        min_roc_auc=resolved.min_roc_auc,
+        brier_score_limit=config.brier_score_limit,
+        ece_limit=config.ece_limit,
+        min_roc_auc=config.min_roc_auc,
         require_positive_backtest=True,
     )
     baseline_stats = compute_baseline_stats(
@@ -839,10 +866,28 @@ def train_and_publish(
         extras["calibrated_test_probabilities"],
         model_version=version,
     )
+    baseline_stats["training_provenance"] = {
+        "priors_kind": priors_kind,
+        "priors_sha256": priors_sha256,
+        "dataset_id": config.dataset_id,
+        "evaluation_scope": "synthetic_holdout_only",
+    }
     feature_schema = {
         "model_version": version,
         "feature_columns": list(FEATURE_COLUMNS),
         "target_column": TARGET_COLUMN,
+        "dataset_id": config.dataset_id,
+        "priors_sha256": priors_sha256,
+        "priors_kind": priors_kind,
+    }
+    metrics_payload = {
+        **asdict(metrics),
+        "model_version": version,
+        "dataset_id": config.dataset_id,
+        "priors_sha256": priors_sha256,
+        "priors_kind": priors_kind,
+        "dataset_manifest": dict(dataset_manifest or {}),
+        "evaluation_scope": "synthetic_holdout_only",
     }
 
     with tempfile.TemporaryDirectory(prefix="zellovest-seat-model-") as directory:
@@ -857,7 +902,7 @@ def train_and_publish(
             json.dumps(asdict(calibration), indent=2, sort_keys=True), encoding="utf-8"
         )
         metrics_path.write_text(
-            json.dumps(asdict(metrics), indent=2, sort_keys=True), encoding="utf-8"
+            json.dumps(metrics_payload, indent=2, sort_keys=True), encoding="utf-8"
         )
         baseline_path.write_text(
             json.dumps(baseline_stats, indent=2, sort_keys=True), encoding="utf-8"
@@ -866,7 +911,14 @@ def train_and_publish(
             json.dumps(feature_schema, indent=2, sort_keys=True), encoding="utf-8"
         )
         model_sha = _sha256(model_path)
-        metadata = {"sha256": model_sha, "model_version": version}
+        metadata = {
+            "sha256": model_sha,
+            "model_version": version,
+            "priors_sha256": priors_sha256,
+            "priors_kind": priors_kind,
+            "dataset_id": config.dataset_id,
+            "artifact_prefix": f"models/{version}",
+        }
         version_prefix = f"models/{version}"
         artifact_specs: Sequence[tuple[Path, str, str]] = (
             (model_path, "model.booster", "application/octet-stream"),
@@ -877,30 +929,37 @@ def train_and_publish(
         )
         for path, name, content_type in artifact_specs:
             _upload_file(
-                resolved,
+                config,
                 path,
                 f"{version_prefix}/{name}",
-                metadata=metadata,
+                metadata={**metadata, "sha256": _sha256(path)},
                 content_type=content_type,
             )
 
-        artifact_uri = f"gs://{resolved.ml_bucket}/{version_prefix}/"
+        artifact_uri = f"gs://{config.ml_bucket}/{version_prefix}/"
         _log_vertex_experiment(
-            resolved,
+            config,
             version=version,
             artifact_uri=artifact_uri,
             metrics=metrics,
-            hyperparameters=hyperparameters,
+            hyperparameters={
+                **hyperparameters,
+                "priors_sha256": priors_sha256,
+                "priors_kind": priors_kind,
+                "dataset_id": config.dataset_id,
+                "dataset_manifest_uri": (dataset_manifest or {}).get("manifest_location", ""),
+                "dataset_manifest_sha256": manifest_sha or "",
+            },
         )
 
         if not shadow_only:
             # Promote only after validation, artifact upload, and experiment logging succeed.
             for path, name, content_type in artifact_specs:
                 _upload_file(
-                    resolved,
+                    config,
                     path,
                     f"models/latest/{name}",
-                    metadata=metadata,
+                    metadata={**metadata, "sha256": _sha256(path)},
                     content_type=content_type,
                 )
 
@@ -908,6 +967,9 @@ def train_and_publish(
         "status": "shadow" if shadow_only else "approved",
         "model_version": version,
         "artifact_uri": artifact_uri,
+        "priors_sha256": priors_sha256,
+        "priors_kind": priors_kind,
+        "dataset_id": config.dataset_id,
         "metrics": asdict(metrics),
         "hyperparameters": hyperparameters,
     }
@@ -916,31 +978,12 @@ def train_and_publish(
     return result
 
 
-def _parse_args() -> argparse.Namespace:
-    """Parse the custom-training container command line."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--feature-table",
-        help="Optional fully-qualified BigQuery Gold feature table override.",
-    )
-    parser.add_argument("--tenant-id", default="", help="Tenant whose labeled rows are used.")
-    parser.add_argument(
-        "--shadow-only",
-        action="store_true",
-        help="Upload versioned challenger artifacts without overwriting models/latest.",
-    )
-    return parser.parse_args()
+def main(argv: list[str] | None = None) -> int:
+    """Route legacy training invocations through the complete prior-driven pipeline."""
+    from zellovest_workers.ml.pipeline import main as pipeline_main
 
-
-def main() -> None:
-    """Run one training and promotion job from a Vertex custom container."""
-    args = _parse_args()
-    config = TrainingConfig.from_environment()
-    if args.feature_table:
-        config = TrainingConfig(**{**asdict(config), "feature_table": args.feature_table})
-    config = TrainingConfig(**{**asdict(config), "tenant_id": args.tenant_id})
-    train_and_publish(config, shadow_only=args.shadow_only)
+    return pipeline_main(argv)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

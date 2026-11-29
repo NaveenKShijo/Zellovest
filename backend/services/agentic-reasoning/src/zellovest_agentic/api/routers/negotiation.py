@@ -167,6 +167,10 @@ async def get_seat_mlops_health(
         ).all()
         return {
             "tenant_id": tenant_id,
+            "training_provenance": (
+                (latest_drift.feature_metrics or {}).get("_training_provenance")
+                if latest_drift else None
+            ),
             "latest_drift": (
                 {
                     "model_version": latest_drift.model_version,

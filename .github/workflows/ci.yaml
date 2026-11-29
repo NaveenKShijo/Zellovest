@@ -43,7 +43,7 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-          cache-dependency-glob: backend/services/workers/uv.lock
+          cache-dependency-glob: backend/uv.lock
 
       - name: Install locked worker dependencies
         run: uv sync --locked --extra dev
@@ -51,7 +51,7 @@ jobs:
       - name: Run forecasting tests
         env:
           PYTHONPATH: src:../../shared/src
-        run: uv run --locked pytest ../../tests/test_seat_forecasting_worker.py ../../tests/test_mlops_pipeline.py ../../tests/test_synthetic_seat_ingestion.py ../../tests/test_vertex_training_submission.py -q
+        run: uv run --locked pytest ../../tests/test_seat_forecasting_worker.py ../../tests/test_mlops_pipeline.py ../../tests/test_priors.py ../../tests/test_ml_pipeline_stages.py ../../tests/test_synthetic_seat_ingestion.py ../../tests/test_vertex_training_submission.py -q
 
       - name: Lint forecasting code
         run: >-
@@ -61,6 +61,8 @@ jobs:
           src/zellovest_workers/tasks/ml_ops.py
           ../../tests/test_seat_forecasting_worker.py
           ../../tests/test_mlops_pipeline.py
+          ../../tests/test_priors.py
+          ../../tests/test_ml_pipeline_stages.py
           ../../tests/test_synthetic_seat_ingestion.py
           ../../tests/test_vertex_training_submission.py
           ../../shared/src/zellovest_shared/config.py
@@ -74,6 +76,24 @@ jobs:
           src/zellovest_workers/ml
           src/zellovest_workers/tasks/seat_forecasting.py
           src/zellovest_workers/tasks/ml_ops.py
+
+      - name: Verify priors are packaged in the worker wheel
+        working-directory: backend
+        run: |
+          uv build --package zellovest-workers --wheel --out-dir dist
+          uv run --package zellovest-workers python - <<'PY'
+          import json
+          import zipfile
+          from pathlib import Path
+          from zellovest_workers.ml.priors.schema import PriorBundle
+          wheel = next(Path('dist').glob('zellovest_workers-*.whl'))
+          with zipfile.ZipFile(wheel) as archive:
+              payload = archive.read('zellovest_workers/ml/priors/v1.json')
+              for name in ('01_bronze_okta_logs.sql', '02_silver_user_activity.sql',
+                           '03_gold_seat_features.sql', '04_gold_prediction_evaluation.sql'):
+                  archive.getinfo(f'zellovest_workers/ml/sql/{name}')
+          PriorBundle.model_validate(json.loads(payload))
+          PY
 
       - name: Install frontend dependencies
         working-directory: frontend

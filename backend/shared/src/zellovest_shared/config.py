@@ -102,6 +102,10 @@ class Settings(BaseSettings):
     ml_online_ece_threshold: float = Field(default=0.06, alias="ML_ONLINE_ECE_THRESHOLD")
     ml_min_retrain_labels: int = Field(default=500, alias="ML_MIN_RETRAIN_LABELS")
     ml_retrain_cadence_days: int = Field(default=30, alias="ML_RETRAIN_CADENCE_DAYS")
+    seat_dataset_id: str = Field(default="benchmark-v1", alias="SEAT_DATASET_ID")
+    ml_raw_prefix: str = Field(default="ml/raw", alias="ML_RAW_PREFIX")
+    ml_priors_prefix: str = Field(default="ml/priors", alias="ML_PRIORS_PREFIX")
+    ml_dataset_prefix: str = Field(default="ml/datasets", alias="ML_DATASET_PREFIX")
     gcs_signed_url_expiry_secs: int = Field(default=900, alias="GCS_SIGNED_URL_EXPIRY_SECS")
     gcs_max_upload_bytes: int = Field(default=52428800, alias="GCS_MAX_UPLOAD_BYTES")
     google_application_credentials: str | None = Field(
@@ -261,6 +265,10 @@ class MLRuntimeSettings(BaseSettings):
     ml_online_ece_threshold: float = Field(default=0.06, alias="ML_ONLINE_ECE_THRESHOLD")
     ml_min_retrain_labels: int = Field(default=500, alias="ML_MIN_RETRAIN_LABELS")
     ml_retrain_cadence_days: int = Field(default=30, alias="ML_RETRAIN_CADENCE_DAYS")
+    seat_dataset_id: str = Field(default="benchmark-v1", alias="SEAT_DATASET_ID")
+    ml_raw_prefix: str = Field(default="ml/raw", alias="ML_RAW_PREFIX")
+    ml_priors_prefix: str = Field(default="ml/priors", alias="ML_PRIORS_PREFIX")
+    ml_dataset_prefix: str = Field(default="ml/datasets", alias="ML_DATASET_PREFIX")
 
 
 @lru_cache

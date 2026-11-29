@@ -1,0 +1,154 @@
+{
+  "assumptions": {
+    "onboarding": "Assignment delay and engagement drift are modeled assumptions.",
+    "scope": "Bootstrap constants are unmeasured and do not validate accuracy."
+  },
+  "calibration": {
+    "intercept_shift": 0.0,
+    "target_retention_rate": 0.7
+  },
+  "decay": {
+    "floor": 0.04,
+    "midpoint_days": 82.5,
+    "steepness_days": 25.0
+  },
+  "departments": {
+    "Engineering": {
+      "annual_churn_rate": 0.08,
+      "annual_growth_rate": 0.1,
+      "person_years": 0.0,
+      "share": 0.34
+    },
+    "Finance": {
+      "annual_churn_rate": 0.09,
+      "annual_growth_rate": 0.04,
+      "person_years": 0.0,
+      "share": 0.08
+    },
+    "HR": {
+      "annual_churn_rate": 0.11,
+      "annual_growth_rate": 0.04,
+      "person_years": 0.0,
+      "share": 0.07
+    },
+    "Marketing": {
+      "annual_churn_rate": 0.16,
+      "annual_growth_rate": 0.06,
+      "person_years": 0.0,
+      "share": 0.15
+    },
+    "Operations": {
+      "annual_churn_rate": 0.14,
+      "annual_growth_rate": 0.05,
+      "person_years": 0.0,
+      "share": 0.12
+    },
+    "Sales": {
+      "annual_churn_rate": 0.24,
+      "annual_growth_rate": 0.08,
+      "person_years": 0.0,
+      "share": 0.24
+    }
+  },
+  "generated_at": "2026-11-28T00:00:00+00:00",
+  "pricing": {
+    "by_category": {
+      "Collaboration": 180.0,
+      "Communication": 240.0,
+      "Design": 900.0,
+      "Engineering": 252.0,
+      "Finance": 600.0,
+      "Marketing": 1200.0,
+      "Operations": 480.0,
+      "Other": 400.0,
+      "Sales": 1800.0
+    },
+    "log_mean": 6.4,
+    "log_std": 0.55
+  },
+  "provenance": [
+    {
+      "kind": "bootstrap_defaults",
+      "license": "internal",
+      "rows": null,
+      "sha256": null,
+      "snapshot_date": null,
+      "source": "zellovest/legacy-hand-tuned-constants",
+      "used_for": [
+        "department_mix",
+        "tenure_hazard",
+        "usage_rate",
+        "decay_curve",
+        "retention_logit"
+      ]
+    }
+  ],
+  "retention_logit": {
+    "beta_days_since_login": 0.0,
+    "beta_dept_churn": -3.2,
+    "beta_log_logins_30d": 0.0,
+    "beta_log_total_spent": 0.0,
+    "beta_support_tickets": 0.0,
+    "beta_tenure_mature": 0.25,
+    "beta_tenure_new": -0.15,
+    "beta_tenure_years": 0.0,
+    "feature_means": {},
+    "feature_stds": {},
+    "form": "persona",
+    "intercept": 0.0,
+    "noise_std": 0.55,
+    "persona_bases": {
+      "abandoning": -1.4,
+      "occasional": 1.1,
+      "power": 2.8,
+      "zombie": -3.1
+    }
+  },
+  "schema_version": 1,
+  "tenure_hazard": {
+    "bucket_edges_months": [
+      0.0,
+      6.0,
+      12.0,
+      24.0,
+      36.0,
+      60.0,
+      999.0
+    ],
+    "monthly_hazard": [
+      0.021,
+      0.014,
+      0.0095,
+      0.0065,
+      0.0042,
+      0.003
+    ]
+  },
+  "usage": {
+    "category_multiplier": {
+      "Collaboration": 1.0,
+      "Communication": 1.0,
+      "Design": 1.0,
+      "Engineering": 1.0,
+      "Finance": 1.0,
+      "Marketing": 1.0,
+      "Operations": 1.0,
+      "Other": 1.0,
+      "Sales": 1.0
+    },
+    "onboarding_delay_days": 22.0,
+    "persona_weights": {
+      "abandoning": 0.16,
+      "occasional": 0.3,
+      "power": 0.42,
+      "zombie": 0.12
+    },
+    "rate_dispersion": 0.0,
+    "rate_mean": 5.5
+  },
+  "utilization": {
+    "active_seat_ratio_mean": 0.78,
+    "active_seat_ratio_std": 0.08
+  },
+  "validation": {}
+}

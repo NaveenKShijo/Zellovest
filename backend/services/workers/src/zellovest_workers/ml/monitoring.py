@@ -140,8 +140,10 @@ def analyze_feature_drift(
     for feature_name, stats in features_baseline.items():
         if feature_name not in live_frame.columns:
             continue
-        values = pd.to_numeric(live_frame[feature_name], errors="coerce").fillna(0.0).to_numpy(
-            dtype=np.float64
+        values = (
+            pd.to_numeric(live_frame[feature_name], errors="coerce")
+            .fillna(0.0)
+            .to_numpy(dtype=np.float64)
         )
         psi = compute_psi(
             stats.get("proportions", []),
@@ -226,9 +228,7 @@ def evaluate_retraining_triggers(
     reasons: list[str] = []
     if drift is not None and drift.severity == "critical":
         if drift.max_sentinel_delta >= 0.15:
-            reasons.append(
-                f"upstream_sentinel_spike(delta={drift.max_sentinel_delta:.3f})"
-            )
+            reasons.append(f"upstream_sentinel_spike(delta={drift.max_sentinel_delta:.3f})")
         else:
             reasons.append(
                 f"critical_drift(max_psi={drift.max_psi:.3f},score_psi={drift.score_psi:.3f})"
@@ -239,9 +239,7 @@ def evaluate_retraining_triggers(
             f"online_brier_degraded({online_brier_score:.4f}>{online_brier_threshold:.4f})"
         )
     if online_ece is not None and online_ece > online_ece_threshold:
-        reasons.append(
-            f"online_ece_degraded({online_ece:.4f}>{online_ece_threshold:.4f})"
-        )
+        reasons.append(f"online_ece_degraded({online_ece:.4f}>{online_ece_threshold:.4f})")
     if new_labeled_rows >= min_new_labels and days_since_last_train >= cadence_days:
         reasons.append(
             f"scheduled_volume_refresh(new_labels={new_labeled_rows},age_days={days_since_last_train})"
@@ -282,6 +280,7 @@ def persist_drift_report(
     retrain_triggered: bool = False,
     trigger_reason: str | None = None,
     training_job_uri: str | None = None,
+    training_provenance: Mapping[str, Any] | None = None,
 ) -> uuid.UUID:
     """Persist one ``MLDriftReport`` row to PostgreSQL."""
     row = analysis.to_orm(
@@ -289,6 +288,11 @@ def persist_drift_report(
         trigger_reason=trigger_reason,
         training_job_uri=training_job_uri,
     )
+    if training_provenance:
+        row.feature_metrics = {
+            **(row.feature_metrics or {}),
+            "_training_provenance": dict(training_provenance),
+        }
     session.add(row)
     session.commit()
     return cast(uuid.UUID, row.id)

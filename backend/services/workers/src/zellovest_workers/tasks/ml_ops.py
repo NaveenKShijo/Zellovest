@@ -140,7 +140,7 @@ def run_drift_monitoring(tenant_id: str | None = None) -> dict[str, Any]:
         job_uri: str | None = None
         if decision.should_retrain and settings.ml_auto_retrain_enabled:
             try:
-                training_result = run_training(resolved_tenant)
+                training_result = run_training(settings.seat_dataset_id)
                 triggered = True
                 job_uri = str(training_result.get("training_job") or "")
             except Exception:
@@ -152,6 +152,7 @@ def run_drift_monitoring(tenant_id: str | None = None) -> dict[str, Any]:
             retrain_triggered=triggered,
             trigger_reason="; ".join(decision.reasons) if decision.reasons else None,
             training_job_uri=job_uri,
+            training_provenance=baseline.get("training_provenance"),
         )
     except Exception:
         session.rollback()

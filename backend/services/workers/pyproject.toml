@@ -21,6 +21,7 @@ dependencies = [
     "lightgbm>=4.7",
     "google-cloud-documentai>=3.0",
     "scikit-learn>=1.4",
+    "scipy>=1.12",
     "numpy>=1.26",
     "pandas>=2.2",
     "pymupdf==2.0",
@@ -55,3 +56,7 @@ disallow_untyped_defs = true
 
 [tool.uv.sources]
 zellovest-shared = { workspace = true }
+
+[tool.setuptools.package-data]
+"zellovest_workers.ml.priors" = ["*.json"]
+"zellovest_workers.ml" = ["sql/*.sql"]

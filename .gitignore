@@ -33,6 +33,11 @@ htmlcov/
 *.p12
 *.pfx
 
+# Raw benchmark datasets stay local; only derived aggregates are committed.
+/data/kaggle/
+.ml-test-tmp/
+.local-ml/
+
 # OS files
 .DS_Store
 Thumbs.db

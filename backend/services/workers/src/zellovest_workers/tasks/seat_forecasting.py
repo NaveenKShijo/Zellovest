@@ -183,6 +183,9 @@ def load_latest_model(settings: Settings | None = None) -> LightGBMPredictor:
         raise RuntimeError("latest model is missing required sha256 GCS metadata")
     if not model_version:
         raise RuntimeError("latest model is missing required model_version GCS metadata")
+    artifact_prefix = metadata.get("artifact_prefix", "models/latest")
+    if artifact_prefix != "models/latest" and artifact_prefix != f"models/{model_version}":
+        raise RuntimeError("model artifact prefix does not match its version")
 
     manifest: dict[str, Any] = {}
     if manifest_path.exists():
@@ -209,12 +212,14 @@ def load_latest_model(settings: Settings | None = None) -> LightGBMPredictor:
         finally:
             temporary.unlink(missing_ok=True)
 
-    calibration_blob = bucket.blob("models/latest/calibration.json")
+    # Versioned sidecars were fully uploaded before the latest booster was
+    # published, so a worker cannot mix two model versions during promotion.
+    calibration_blob = bucket.blob(f"{artifact_prefix}/calibration.json")
     calibration_data = json.loads(calibration_blob.download_as_bytes().decode("utf-8"))
     calibration = CalibrationParameters(**calibration_data)
 
     feature_columns: list[str] | None = None
-    schema_blob = bucket.blob("models/latest/feature_schema.json")
+    schema_blob = bucket.blob(f"{artifact_prefix}/feature_schema.json")
     try:
         if schema_blob.exists():
             schema_data = json.loads(schema_blob.download_as_bytes().decode("utf-8"))
@@ -222,6 +227,8 @@ def load_latest_model(settings: Settings | None = None) -> LightGBMPredictor:
             if isinstance(cols, list) and cols:
                 feature_columns = [str(col) for col in cols]
     except Exception:
+        if artifact_prefix != "models/latest":
+            raise
         feature_columns = None
 
     _atomic_write(
