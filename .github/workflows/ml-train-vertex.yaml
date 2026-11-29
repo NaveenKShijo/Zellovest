@@ -42,8 +42,7 @@ jobs:
       SEAT_DATASET_ID: ${{ inputs.dataset_id }}
       VERTEX_AI_REGION: ${{ vars.VERTEX_AI_REGION || 'us-central1' }}
       VERTEX_TRAINING_IMAGE_URI: ${{ vars.GCP_ARTIFACT_REGISTRY_LOCATION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.GCP_ARTIFACT_REGISTRY_REPOSITORY }}/zellovest-workers:${{ inputs.training_image_tag }}
-      GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}
-      VERTEX_TRAINING_SERVICE_ACCOUNT: ${{ vars.VERTEX_TRAINING_SERVICE_ACCOUNT }}
+      GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}      
       CLOUD_RUN_EXTRACTION_SERVICE_ACCOUNT: ${{ vars.CLOUD_RUN_EXTRACTION_SERVICE_ACCOUNT }}
       CLOUD_RUN_EXTRACTION_JOB: ${{ vars.CLOUD_RUN_EXTRACTION_JOB || 'seat-priors-extract' }}
       ML_RAW_PREFIX: ${{ vars.ML_RAW_PREFIX || 'ml/raw' }}
@@ -74,8 +73,8 @@ jobs:
             echo 'dataset_id must contain letters, digits, underscores, or hyphens.' >&2
             exit 1
           fi
-          if [[ -z "$VERTEX_TRAINING_SERVICE_ACCOUNT" ]]; then
-            echo 'Set VERTEX_TRAINING_SERVICE_ACCOUNT to the training runtime identity.' >&2
+          if [[ -z "$GCP_SERVICE_ACCOUNT" ]]; then
+            echo 'Set GCP_SERVICE_ACCOUNT to the training runtime identity.' >&2
             exit 1
           fi
 
