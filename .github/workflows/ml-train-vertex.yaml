@@ -43,7 +43,6 @@ jobs:
       VERTEX_AI_REGION: ${{ vars.VERTEX_AI_REGION || 'us-central1' }}
       VERTEX_TRAINING_IMAGE_URI: ${{ vars.GCP_ARTIFACT_REGISTRY_LOCATION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.GCP_ARTIFACT_REGISTRY_REPOSITORY }}/zellovest-workers:${{ inputs.training_image_tag }}
       GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}      
-      CLOUD_RUN_EXTRACTION_SERVICE_ACCOUNT: ${{ vars.CLOUD_RUN_EXTRACTION_SERVICE_ACCOUNT }}
       CLOUD_RUN_EXTRACTION_JOB: ${{ vars.CLOUD_RUN_EXTRACTION_JOB || 'seat-priors-extract' }}
       ML_RAW_PREFIX: ${{ vars.ML_RAW_PREFIX || 'ml/raw' }}
       ML_PRIORS_PREFIX: ${{ vars.ML_PRIORS_PREFIX || 'ml/priors' }}
@@ -107,14 +106,14 @@ jobs:
         if: inputs.extract_priors
         run: |
           set -euo pipefail
-          if [[ -z "$GCS_RAW_BUCKET" || -z "$GCS_ML_BUCKET" || -z "$CLOUD_RUN_EXTRACTION_SERVICE_ACCOUNT" ]]; then
-            echo 'Set raw/model buckets and CLOUD_RUN_EXTRACTION_SERVICE_ACCOUNT.' >&2
+          if [[ -z "$GCS_RAW_BUCKET" || -z "$GCS_ML_BUCKET" || -z "$GCP_SERVICE_ACCOUNT" ]]; then
+            echo 'Set raw/model buckets and GCP_SERVICE_ACCOUNT.' >&2
             exit 1
           fi
           gcloud run jobs deploy "$CLOUD_RUN_EXTRACTION_JOB" \
             --project "$GOOGLE_CLOUD_PROJECT" --region "$VERTEX_AI_REGION" \
             --image "$VERTEX_TRAINING_IMAGE_URI" \
-            --service-account "$CLOUD_RUN_EXTRACTION_SERVICE_ACCOUNT" \
+            --service-account "$GCP_SERVICE_ACCOUNT" \
             --command python \
             --args="-m,zellovest_workers.ml.extraction_job,--dataset-id,$SEAT_DATASET_ID" \
             --set-env-vars="GOOGLE_CLOUD_PROJECT=$GOOGLE_CLOUD_PROJECT,GCS_RAW_BUCKET=$GCS_RAW_BUCKET,GCS_ML_BUCKET=$GCS_ML_BUCKET,ML_RAW_PREFIX=$ML_RAW_PREFIX,ML_PRIORS_PREFIX=$ML_PRIORS_PREFIX" \
