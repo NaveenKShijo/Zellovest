@@ -42,7 +42,7 @@ class IngestionAPISettings(BaseSettings):
     ramp_auth_url: str = Field(default="https://demo.ramp.com/v1/authorize")
     ramp_token_url: str = Field(default="https://demo-api.ramp.com/developer/v1/token")
     ramp_api_base_url: str = Field(default="https://demo-api.ramp.com")
-    ramp_redirect_uri: str = Field(default="http://localhost:8003/api/v1/integrations/ramp/callback")
+    ramp_redirect_uri: str = Field(alias="RAMP_REDIRECT_URI")
     ramp_webhook_secret: str = Field(alias="RAMP_WEBHOOK_SECRET")
     ramp_webhook_signature_header: str = Field(default="X-Ramp-Signature")
 
@@ -59,7 +59,6 @@ class IngestionAPISettings(BaseSettings):
     okta_client_id: str = Field(default="", alias="OKTA_CLIENT_ID")
     okta_client_secret: str = Field(default="", alias="OKTA_CLIENT_SECRET")
     okta_redirect_uri: str = Field(
-        default="http://localhost:8003/api/v1/integrations/okta/callback",
         alias="OKTA_REDIRECT_URI",
     )
 
