@@ -96,58 +96,23 @@ jobs:
             --tunnel-through-iap \
             --quiet
 
-      - name: Pull, migrate, restart, and verify the release
+      - name: Deploy and verify release
         run: |
-          set -euo pipefail
-          remote_command=$(cat <<EOF
-          set -euo pipefail
-          cd '$GCP_DEPLOY_DIR'
-          if [[ ! -f .env ]]; then
-            echo 'Production .env is missing from the deployment directory.' >&2
-            exit 1
-          fi
-          command -v docker >/dev/null
-          command -v gcloud >/dev/null
-          # Docker pulls authenticate with the service account attached to the VM.
-          sudo gcloud auth configure-docker '$GCP_ARTIFACT_REGISTRY_LOCATION-docker.pkg.dev' --quiet
-          if [[ -f .env.release ]]; then cp .env.release .env.release.previous; fi
-          printf 'APP_IMAGE_TAG=%s\\n' '$APP_IMAGE_TAG' > .env.release.tmp
-          mv .env.release.tmp .env.release
-          compose=(sudo docker compose --env-file .env --env-file .env.release -f docker-compose.yml)
-          if ! "\${compose[@]}" pull || ! "\${compose[@]}" up -d --remove-orphans; then
-            if [[ -f .env.release.previous ]]; then
-              mv .env.release.previous .env.release
-              "\${compose[@]}" up -d --remove-orphans || true
-            fi
-            exit 1
-          fi
-          healthy=false
-          for attempt in {1..36}; do
-            healthy=true
-            for service in postgres redis procurement-core ingestion-api agentic-reasoning mcp-procurement mcp-documents mcp-external frontend; do
-              container_id=\$("\${compose[@]}" ps -q "\$service")
-              status=\$(sudo docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "\$container_id" 2>/dev/null || true)
-              if [[ "\$status" != healthy ]]; then healthy=false; break; fi
-            done
-            if [[ "\$healthy" == true ]]; then break; fi
-            sleep 5
-          done
-          if [[ "\$healthy" != true ]]; then
-            "\${compose[@]}" ps
-            if [[ -f .env.release.previous ]]; then
-              mv .env.release.previous .env.release
-              "\${compose[@]}" up -d --remove-orphans || true
-            fi
-            echo 'Release did not become healthy; deployment failed.' >&2
-            exit 1
-          fi
-          rm -f .env.release.previous
-          "\${compose[@]}" ps
-          EOF
-          )
           gcloud compute ssh "$GCP_VM_NAME" \
             --project "$GCP_PROJECT_ID" \
             --zone "$GCP_VM_ZONE" \
             --tunnel-through-iap \
             --quiet \
-            --command "$remote_command"
+            --command "
+              set -e
+              cd '$GCP_DEPLOY_DIR'
+      
+              echo 'APP_IMAGE_TAG=$APP_IMAGE_TAG' > .env.release
+      
+              sudo docker compose --env-file .env --env-file .env.release pull
+      
+              sudo docker compose --env-file .env --env-file .env.release \
+                up -d --remove-orphans --wait --wait-timeout 180
+      
+              sudo docker compose --env-file .env --env-file .env.release ps
+            "
