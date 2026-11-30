@@ -16,6 +16,7 @@ dependencies = [
     "python-multipart>=0.0.6",
     "google-cloud-storage>=2.18",
     "celery[redis]>=5.3",
+    "pymupdf==2.0"
 ]
 
 [project.optional-dependencies]

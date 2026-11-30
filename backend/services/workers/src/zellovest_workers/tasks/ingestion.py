@@ -76,7 +76,7 @@ from zellovest_shared.workers.ramp_client import (
     is_auth_failure as is_ramp_auth_failure,
 )
 
-from zellovest_workers.celery_app import QUEUE_INGESTION, celery_app
+from zellovest_workers.celery_app import QUEUE_ANALYTICS, QUEUE_INGESTION, celery_app
 
 logger = get_logger(__name__)
 
@@ -2009,6 +2009,22 @@ def sync_okta_batch(
                 "okta_batch_complete", tenant_id=tenant_id,
                 records=total_records, per_entity=per_entity,
             )
+            if per_entity.get("logs", 0) > 0:
+                try:
+                    result = celery_app.send_task(
+                        "zellovest.workers.tasks.forecasting.refresh_seat_features",
+                        kwargs={"tenant_id": tenant_id},
+                        queue=QUEUE_ANALYTICS,
+                    )
+                    logger.info(
+                        "seat_feature_refresh_queued", tenant_id=tenant_id,
+                        sync_id=sync_id, task_id=result.id,
+                    )
+                except Exception:
+                    logger.exception(
+                        "seat_feature_refresh_enqueue_failed", tenant_id=tenant_id,
+                        sync_id=sync_id,
+                    )
             return {
                 "sync_id": sync_id,
                 "records": total_records,

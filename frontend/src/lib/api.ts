@@ -372,6 +372,8 @@ export function useApi() {
     },
     negotiation: {
       seatForecasts: () => request<PersistedSeatForecast[]>('/agentic/negotiation/seat-forecasts'),
+      refreshSeatForecasts: () => request<{ task_id: string; status: string }>('/agentic/negotiation/seat-forecasts/refresh', { method: 'POST' }),
+      seatForecastRefreshStatus: (taskId: string) => request<{ status: string; stage?: string; message?: string; forecasts_written?: number }>(`/agentic/negotiation/seat-forecasts/refresh/${encodeURIComponent(taskId)}`),
       briefSourceVersion: (vendorId: string) =>
         request<{ version: string }>(`/agentic/negotiation/brief/source-version?vendor_id=${encodeURIComponent(vendorId)}`),
       upcomingRenewals: async (params?: {

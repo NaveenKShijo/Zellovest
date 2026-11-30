@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
+import redis
+from celery import Task
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from zellovest_shared.config import Settings, get_settings
@@ -25,6 +27,7 @@ from zellovest_shared.workers.gcs_writer import make_storage_client
 
 from zellovest_workers.celery_app import QUEUE_ANALYTICS, celery_app
 from zellovest_workers.ml.evaluation import build_prediction_log_rows, log_seat_predictions
+from zellovest_workers.ml.feature_pipeline import FeaturePipelineConfig, run_feature_pipeline
 from zellovest_workers.ml.optimizer import optimize_commitment
 from zellovest_workers.ml.train_vertex import (
     FEATURE_COLUMNS,
@@ -420,7 +423,13 @@ def _score_and_build(
             f"BigQuery feature coverage is incomplete for {len(missing)} active seat assignments"
         )
 
-    scored_features = [feature_index[(seat.employee_id, seat.vendor_id)] for seat in selected_seats]
+    scored_features = []
+    for seat in selected_seats:
+        features = dict(feature_index[(seat.employee_id, seat.vendor_id)])
+        actual_horizon = features.get("actual_days_to_renewal")
+        if actual_horizon is not None:
+            features["renewal_horizon_days"] = actual_horizon
+        scored_features.append(features)
     if hasattr(predictor, "predict_with_raw"):
         raw_probabilities, probabilities = predictor.predict_with_raw(scored_features)
     else:
@@ -465,12 +474,13 @@ def _score_and_build(
             raise ValueError(f"true-up penalty rate is missing for vendor {vendor_id}")
 
         dept_growth_rate = float(sample_features.get("department_growth_rate") or 0.0)
+        actual_horizon = sample_features.get("actual_days_to_renewal")
         optimization = optimize_commitment(
             group_probabilities,
             float(annual_cost_value),
             float(penalty_value),
             departments=[department] * len(group_probabilities),
-            horizon_days=horizon_days,
+            horizon_days=max(1, int(actual_horizon)) if actual_horizon is not None else horizon_days,
             expected_growth_rate=dept_growth_rate,
             growth_attach_rate=growth_attach_rate,
         )
@@ -555,11 +565,11 @@ def build_forecast_records(
 
 
 def persist_forecasts(session: Session, records: Sequence[ForecastRecord]) -> list[uuid.UUID]:
-    """Insert forecasts idempotently using tenant, vendor, department, date, and horizon."""
+    """Save the latest calculation for each tenant, vendor, department, date, and horizon."""
     inserted: list[uuid.UUID] = []
     for record in records:
-        existing_id = session.scalar(
-            select(SeatForecast.id).where(
+        existing = session.scalar(
+            select(SeatForecast).where(
                 SeatForecast.tenant_id == record.tenant_id,
                 SeatForecast.vendor_id == record.vendor_id,
                 SeatForecast.department == record.department,
@@ -567,8 +577,16 @@ def persist_forecasts(session: Session, records: Sequence[ForecastRecord]) -> li
                 SeatForecast.horizon_days == record.horizon_days,
             )
         )
-        if existing_id is not None:
-            inserted.append(existing_id)
+        if existing is not None:
+            fresh = record.to_orm()
+            for name in (
+                "department_id", "renewal_date", "current_seats", "recommended_seats",
+                "headcount_growth_seats", "retention_curve", "confidence", "shelfware_amount",
+                "trueup_risk_amount", "savings_estimate", "model_version",
+            ):
+                setattr(existing, name, getattr(fresh, name))
+            existing.created_at = datetime.now(UTC)
+            inserted.append(existing.id)
             continue
         row = record.to_orm()
         session.add(row)
@@ -576,6 +594,46 @@ def persist_forecasts(session: Session, records: Sequence[ForecastRecord]) -> li
         inserted.append(row.id)
     session.commit()
     return inserted
+
+
+@celery_app.task(
+    name="zellovest.workers.tasks.forecasting.refresh_seat_features",
+    bind=True,
+    queue=QUEUE_ANALYTICS,
+    max_retries=10,
+)
+def refresh_seat_features(
+    self: Task, tenant_id: str, run_forecasts: bool = False,
+) -> dict[str, Any]:
+    """Refresh Gold features after a sync, optionally followed by inference."""
+    configured_tenant = os.getenv("TENANT_ID", "").strip()
+    if not configured_tenant or configured_tenant != tenant_id:
+        raise ValueError("TENANT_ID must match the tenant owning the raw feature feeds")
+    settings = get_settings()
+    client = redis.Redis.from_url(settings.redis_url)
+    lock = client.lock("seat-feature-refresh", timeout=7200, blocking_timeout=0)
+    if not lock.acquire():
+        raise self.retry(countdown=30)
+    try:
+        self.update_state(state="PROGRESS", meta={"stage": "refreshing_features"})
+        completed = run_feature_pipeline(
+            FeaturePipelineConfig.from_environment(tenant_id=tenant_id)
+        )
+        logger.info("seat_feature_refresh_completed", tenant_id=tenant_id, scripts=completed)
+        results = []
+        if run_forecasts:
+            self.update_state(state="PROGRESS", meta={"stage": "forecasting"})
+            for horizon in sorted(ALLOWED_HORIZONS, reverse=True):
+                results.append(run_seat_forecast.run(tenant_id, horizon))
+        return {
+            "status": "completed", "tenant_id": tenant_id,
+            "forecasts_written": sum(item.get("forecasts_written", 0) for item in results),
+        }
+    except Exception:
+        logger.exception("seat_feature_refresh_failed", tenant_id=tenant_id)
+        raise
+    finally:
+        lock.release()
 
 
 @celery_app.task(

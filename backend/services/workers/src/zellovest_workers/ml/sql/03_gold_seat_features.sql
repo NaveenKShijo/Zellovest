@@ -1,4 +1,6 @@
--- Point-in-time seat-retention features at the four renewal horizons.
+-- Point-in-time seat-retention features for the four renewal horizon buckets.
+-- Future renewals use today's data once a bucket is reached; the model receives
+-- actual days to renewal, while renewal_horizon_days remains the bucket key.
 -- Future renewals retain a NULL target for inference; completed renewals have
 -- leakage-safe labels based only on activity in the final pre-renewal month.
 
@@ -98,7 +100,12 @@ seat_snapshots AS (
     contracts.annual_seat_cost,
     contracts.trueup_penalty_rate,
     horizon_days AS renewal_horizon_days,
-    DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY) AS feature_as_of_date
+    CASE
+      WHEN contracts.renewal_date > CURRENT_DATE()
+        AND DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY) <= CURRENT_DATE()
+      THEN CURRENT_DATE()
+      ELSE DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY)
+    END AS feature_as_of_date
   FROM assignments
   JOIN contracts
     ON contracts.tenant_id = assignments.tenant_id
@@ -111,10 +118,20 @@ seat_snapshots AS (
     ON employees.tenant_id = assignments.tenant_id
    AND employees.employee_id = assignments.employee_id
   CROSS JOIN UNNEST([120, 90, 60, 30]) AS horizon_days
-  WHERE assignments.assigned_at <= DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY)
+  WHERE assignments.assigned_at <= CASE
+      WHEN contracts.renewal_date > CURRENT_DATE()
+        AND DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY) <= CURRENT_DATE()
+      THEN CURRENT_DATE()
+      ELSE DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY)
+    END
     AND (
       assignments.unassigned_at IS NULL
-      OR assignments.unassigned_at > DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY)
+      OR assignments.unassigned_at > CASE
+        WHEN contracts.renewal_date > CURRENT_DATE()
+          AND DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY) <= CURRENT_DATE()
+        THEN CURRENT_DATE()
+        ELSE DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY)
+      END
     )
 ),
 activity_features AS (
@@ -210,6 +227,7 @@ SELECT
   features.renewal_date,
   features.renewal_horizon_days,
   features.feature_as_of_date,
+  DATE_DIFF(features.renewal_date, features.feature_as_of_date, DAY) AS actual_days_to_renewal,
   COALESCE(features.annual_seat_cost, 0.0) AS annual_seat_cost,
   features.trueup_penalty_rate,
   features.logins_30d,

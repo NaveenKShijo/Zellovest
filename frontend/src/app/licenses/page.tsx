@@ -23,6 +23,10 @@ export default function LicensesPage() {
   const [horizon, setHorizon] = useState('all');
   const [sort, setSort] = useState<'recent' | 'reduction' | 'risk'>('recent');
   const [loadedAt, setLoadedAt] = useState<number | null>(null);
+  const [forecastTask, setForecastTask] = useState<string | null>(null);
+  const [forecastMessage, setForecastMessage] = useState('');
+  const [forecastError, setForecastError] = useState(false);
+  const [startingForecast, setStartingForecast] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -33,6 +37,44 @@ export default function LicensesPage() {
     });
     return () => { active = false; };
   }, [api, retry]);
+
+  useEffect(() => {
+    if (!forecastTask) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const result = await api.negotiation.seatForecastRefreshStatus(forecastTask);
+        if (!active) return;
+        if (result.status === 'completed') {
+          setForecastTask(null);
+          setForecastMessage(result.forecasts_written ? `Forecasts updated for ${result.forecasts_written} groups.` : 'No eligible renewal forecasts were found.');
+          setRetry((value) => value + 1);
+        } else if (result.status === 'failed') {
+          setForecastTask(null);
+          setForecastError(true);
+          setForecastMessage(result.message || 'Forecast refresh failed.');
+        } else {
+          setForecastMessage(result.stage === 'forecasting' ? 'Calculating forecasts…' : 'Refreshing usage features…');
+          timer = setTimeout(poll, 3000);
+        }
+      } catch (err) {
+        if (active) { setForecastTask(null); setForecastError(true); setForecastMessage(err instanceof Error ? err.message : 'Could not check forecast progress.'); }
+      }
+    };
+    void poll();
+    return () => { active = false; clearTimeout(timer); };
+  }, [api, forecastTask]);
+
+  const startForecast = async () => {
+    setStartingForecast(true); setForecastError(false); setForecastMessage('Starting forecast refresh…');
+    try {
+      const result = await api.negotiation.refreshSeatForecasts();
+      setForecastTask(result.task_id);
+    } catch (err) {
+      setForecastError(true); setForecastMessage(err instanceof Error ? err.message : 'Could not start forecast refresh.');
+    } finally { setStartingForecast(false); }
+  };
 
   const filtered = useMemo(() => {
     const matches = (showHistory ? rows : latestForecasts(rows)).filter((row) => `${row.vendor_name} ${row.department ?? ''}`.toLowerCase().includes(search.trim().toLowerCase()) && (horizon === 'all' || String(row.retention_curve?.horizon_days ?? 'unknown') === horizon));
@@ -46,7 +88,8 @@ export default function LicensesPage() {
   const retryLoad = () => { setStatus('loading'); setRetry((value) => value + 1); };
   const prompt = forecast ? `Help me review the ${forecast.vendor_name} license renewal forecast for ${forecast.department || 'the department'}. The ${forecast.forecast_date} forecast recommends ${forecast.recommended_seats} seats from ${forecast.current_seats} assigned seats. Investigate renewal timing, contract terms and true-up penalties with sources.` : '';
   return <main className={styles.page}>
-    <header className={styles.header}><div><span className={styles.eyebrow}>RENEWAL INTELLIGENCE</span><h1>License forecasting</h1><p>Review seat commitments, potential savings and the cost of demand exceeding your commitment.</p></div><button className={styles.secondary} onClick={retryLoad} disabled={status === 'loading'}>Refresh forecasts</button></header>
+    <header className={styles.header}><div><span className={styles.eyebrow}>RENEWAL INTELLIGENCE</span><h1>License forecasting</h1><p>Review seat commitments, potential savings and the cost of demand exceeding your commitment.</p></div><div className={styles.actions}><button type="button" className={styles.primary} onClick={startForecast} disabled={startingForecast || !!forecastTask}>Calculate latest forecasts</button><button type="button" className={styles.secondary} onClick={retryLoad} disabled={status === 'loading'}>Reload results</button></div></header>
+    {forecastMessage && <div className={styles.notice} role={forecastError ? 'alert' : 'status'}>{forecastMessage}</div>}
     {status === 'loading' && <div className={styles.state} role="status">Loading forecast results…</div>}
     {status === 'error' && <div className={styles.state} role="alert"><h2>Could not load forecasts</h2><p>{error}</p><button className={styles.secondary} onClick={retryLoad}>Try again</button></div>}
     {status === 'ready' && rows.length === 0 && <div className={styles.state}><h2>No forecasts for this organization yet</h2><p>No forecast records were returned for your signed-in organization. If a forecast was already generated, check that the forecasting worker and application use the same database and organization, then refresh this page.</p><div className={styles.actions}><button type="button" className={styles.secondary} onClick={retryLoad}>Refresh forecasts</button><Link href="/integrations">Review integrations →</Link></div></div>}

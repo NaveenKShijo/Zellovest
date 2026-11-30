@@ -20,7 +20,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from zellovest_shared.db.core import Vendor
@@ -79,6 +79,90 @@ from zellovest_agentic.services.tracing import trace_span
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/negotiation", tags=["negotiation"])
+
+
+def _forecast_queue(request: Request) -> Any:
+    """Create a Celery producer using the application's configured Redis broker."""
+    from celery import Celery
+
+    redis_url = request.app.state.settings.redis_url
+    return Celery("seat_forecast_api", broker=redis_url, backend=redis_url)
+
+
+@router.post("/seat-forecasts/refresh", status_code=202)
+async def refresh_seat_forecasts(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, str]:
+    """Queue a tenant-scoped feature refresh followed by seat forecasting."""
+    tenant_id = normalize_tenant_id(current_user.tenant_id)
+    task_id = str(uuid.uuid4())
+    client = getattr(request.app.state, "redis", None)
+    if client is None:
+        raise HTTPException(status_code=503, detail="Forecast queue is unavailable")
+    key = f"seat-forecast-refresh:{task_id}"
+    try:
+        client.setex(key, 86400, tenant_id)
+        _forecast_queue(request).send_task(
+            "zellovest.workers.tasks.forecasting.refresh_seat_features",
+            kwargs={"tenant_id": tenant_id, "run_forecasts": True},
+            task_id=task_id,
+            queue="analytics_tasks",
+        )
+    except Exception as exc:
+        try:
+            client.delete(key)
+        except Exception:
+            logger.warning("seat_forecast_refresh_cleanup_failed", task_id=task_id)
+        logger.exception("seat_forecast_refresh_enqueue_failed", tenant_id=tenant_id)
+        raise HTTPException(status_code=503, detail="Unable to queue forecast refresh") from exc
+    logger.info("seat_forecast_refresh_queued", tenant_id=tenant_id, task_id=task_id)
+    return {"task_id": task_id, "status": "queued"}
+
+
+@router.get("/seat-forecasts/refresh/{task_id}")
+async def seat_forecast_refresh_status(
+    task_id: uuid.UUID,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return the progress of a refresh belonging to the authenticated tenant."""
+    tenant_id = normalize_tenant_id(current_user.tenant_id)
+    client = getattr(request.app.state, "redis", None)
+    if client is None:
+        raise HTTPException(status_code=503, detail="Forecast queue is unavailable")
+    try:
+        owner = client.get(f"seat-forecast-refresh:{task_id}")
+        if isinstance(owner, bytes):
+            owner = owner.decode("utf-8")
+        if owner != tenant_id:
+            raise HTTPException(status_code=404, detail="Forecast refresh not found")
+        result = _forecast_queue(request).AsyncResult(str(task_id))
+        state = result.state
+        if state == "SUCCESS":
+            return {
+                "status": "completed",
+                "forecasts_written": result.result.get("forecasts_written", 0),
+            }
+        if state in ("FAILURE", "REVOKED"):
+            error = str(result.result)
+            if "Missing required raw feeds" in error:
+                message = "Required usage, employee, assignment, or contract feeds are missing."
+            elif "TENANT_ID must match" in error:
+                message = "The forecasting tenant is not configured for this organization."
+            else:
+                message = "Forecast refresh failed. Check the analytics worker logs."
+            return {"status": "failed", "message": message}
+        stage = result.info.get("stage") if isinstance(result.info, dict) else None
+        return {
+            "status": "running" if state in ("STARTED", "PROGRESS") else "queued",
+            "stage": stage,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("seat_forecast_refresh_status_failed", tenant_id=tenant_id)
+        raise HTTPException(status_code=503, detail="Unable to load forecast status") from exc
 
 
 @router.get("/seat-forecasts")
