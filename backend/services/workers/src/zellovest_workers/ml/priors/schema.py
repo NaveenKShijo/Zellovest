@@ -155,7 +155,7 @@ class RetentionLogitPrior(PriorModel):
             return self
         if self.beta_days_since_login > 0.0:
             raise ValueError(
-                "beta_days_since_login must be non-positive (recency reduces retention)"
+                "beta_days_since_login must be negative or zero (recency reduces retention)"
             )
         if self.beta_log_logins_30d < 0.0:
             raise ValueError("beta_log_logins_30d must be non-negative (usage increases retention)")
