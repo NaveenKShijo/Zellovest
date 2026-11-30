@@ -341,7 +341,8 @@ def extract_retention_logit(
 
     Coefficients are fitted on standardised inputs for numerical stability and
     then converted back to raw units, because the generator applies them to
-    unstandardised feature values.
+    unstandardised feature values. Rows with invalid predictor values are
+    excluded from the fit and counted in the returned summary.
     """
     from sklearn.linear_model import LogisticRegression
 
@@ -351,37 +352,55 @@ def extract_retention_logit(
     working = working.dropna(subset=["_churn"])
     if not set(working["_churn"].unique()).issubset({0, 1}):
         raise SourceDataError("churn: labels must be binary 0/1")
+
+    raw_features: dict[str, pd.Series] = {
+        "days_since_login": pd.to_numeric(
+            working[columns["last_login_days"]], errors="coerce"
+        ),
+        "logins_per_month": pd.to_numeric(
+            working[columns["usage_frequency"]], errors="coerce"
+        ),
+    }
+    if "support_tickets" in columns:
+        raw_features["support_tickets"] = pd.to_numeric(
+            working[columns["support_tickets"]], errors="coerce"
+        )
+    if "total_spent" in columns:
+        raw_features["total_spent"] = pd.to_numeric(
+            working[columns["total_spent"]], errors="coerce"
+        )
+
+    raw_design = pd.DataFrame(raw_features, index=working.index)
+    raw_values = raw_design.to_numpy(dtype=np.float64, na_value=np.nan)
+    invalid_cells = ~np.isfinite(raw_values) | (raw_values < 0)
+    valid_rows = ~invalid_cells.any(axis=1)
+    dropped_rows = int((~valid_rows).sum())
+    if dropped_rows:
+        invalid_by_feature = {
+            name: int(count)
+            for name, count in zip(raw_design.columns, invalid_cells.sum(axis=0), strict=True)
+        }
+        logger.warning(
+            "churn_invalid_feature_rows_dropped",
+            rows_dropped=dropped_rows,
+            rows_before=len(working),
+            invalid_values_by_feature=invalid_by_feature,
+        )
+        working = working.loc[valid_rows].copy()
+        raw_design = raw_design.loc[valid_rows]
+
     if working["_churn"].nunique() != 2:
         raise SourceDataError("churn: target must contain both churned and retained rows")
     if len(working) < 50:
-        raise SourceDataError("churn: at least 50 labelled rows are required")
+        raise SourceDataError("churn: at least 50 valid labelled rows are required")
 
-    features: list[tuple[str, pd.Series]] = [
-        (
-            "days_since_login",
-            pd.to_numeric(working[columns["last_login_days"]], errors="coerce"),
-        ),
-        (
-            "log_logins_30d",
-            np.log1p(pd.to_numeric(working[columns["usage_frequency"]], errors="coerce")),
-        ),
-    ]
-    if "support_tickets" in columns:
-        features.append(
-            (
-                "support_tickets",
-                np.log1p(pd.to_numeric(working[columns["support_tickets"]], errors="coerce")),
-            )
-        )
-    if "total_spent" in columns:
-        features.append(
-            (
-                "log_total_spent",
-                np.log1p(pd.to_numeric(working[columns["total_spent"]], errors="coerce")),
-            )
-        )
-
-    design = pd.DataFrame(dict(features))
+    design = pd.DataFrame(index=working.index)
+    design["days_since_login"] = raw_design["days_since_login"]
+    design["log_logins_30d"] = np.log1p(raw_design["logins_per_month"])
+    if "support_tickets" in raw_design:
+        design["support_tickets"] = np.log1p(raw_design["support_tickets"])
+    if "total_spent" in raw_design:
+        design["log_total_spent"] = np.log1p(raw_design["total_spent"])
     if not np.isfinite(design.to_numpy()).all() or (design < 0).any().any():
         raise SourceDataError("churn: features must be finite, non-negative numbers")
     labels = working["_churn"].to_numpy(dtype=int)
@@ -423,6 +442,7 @@ def extract_retention_logit(
     )
     summary = {
         "churn_rows": float(len(working)),
+        "churn_rows_dropped_invalid_features": float(dropped_rows),
         "churn_positive_rate": round(float(labels.mean()), 6),
     }
     return bundle, summary
