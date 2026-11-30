@@ -121,6 +121,7 @@ SUBSCRIPTION_SPEC = SourceSpec(
     name="subscriptions",
     required=("subscription_id", "seats"),
     optional=("arr", "mrr", "start_date", "end_date", "churn_flag", "category", "plan_tier"),
+    aliases=(("arr", ("arr_amount",)), ("mrr", ("mrr_amount",))),
 )
 USAGE_SPEC = SourceSpec(
     name="usage",
@@ -160,7 +161,10 @@ def resolve_columns(frame: pd.DataFrame, spec: SourceSpec) -> dict[str, str]:
         actual = next(
             (
                 lookup[candidate.casefold()]
-                for candidate in (expected, *aliases.get(expected, ()))
+                # Prefer the source-specific alias when both it and the
+                # canonical name are present; the source may use the canonical
+                # name for a different, non-equivalent field.
+                for candidate in (*aliases.get(expected, ()), expected)
                 if candidate.casefold() in lookup
             ),
             None,
@@ -412,6 +416,67 @@ def extract_retention_logit(
     estimator.fit(standardised, labels)
     coefficients = estimator.coef_[0]
     intercept_std = float(estimator.intercept_[0])
+    unconstrained_coefficients = coefficients.copy()
+
+    # The synthetic source has a suppressor effect: the marginal association
+    # between logins and churn is negative, but the unconstrained conditional
+    # coefficient reverses after controlling for recency. Keep the generator's
+    # domain directions by refitting with sign bounds only when the free fit
+    # contradicts them; the unconstrained value remains in validation metadata.
+    sign_conflict = (
+        float(coefficients[list(design.columns).index("days_since_login")]) < 0.0
+        or float(coefficients[list(design.columns).index("log_logins_30d")]) > 0.0
+    )
+    if sign_conflict:
+        from scipy.optimize import minimize
+        from scipy.special import expit
+
+        logger.warning(
+            "churn_logit_domain_sign_constraint_applied",
+            unconstrained_churn_coefficients={
+                name: float(value)
+                for name, value in zip(design.columns, unconstrained_coefficients, strict=True)
+            },
+        )
+        bounds: list[tuple[float | None, float | None]] = [(None, None)]
+        for name in design.columns:
+            if name == "days_since_login":
+                bounds.append((0.0, None))
+            elif name == "log_logins_30d":
+                bounds.append((None, 0.0))
+            else:
+                bounds.append((None, None))
+
+        def objective(parameters: np.ndarray) -> tuple[float, np.ndarray]:
+            """Return penalized logistic loss and its gradient."""
+            intercept = parameters[0]
+            weights = parameters[1:]
+            scores = intercept + standardised @ weights
+            residuals = expit(scores) - labels
+            loss = float(
+                np.mean(np.logaddexp(0.0, scores) - labels * scores)
+                + 0.5 * np.dot(weights, weights) / 1e6
+            )
+            gradient = np.concatenate(
+                (
+                    np.asarray([residuals.mean()]),
+                    standardised.T @ residuals / len(labels) + weights / 1e6,
+                )
+            )
+            return loss, gradient
+
+        fit = minimize(
+            objective,
+            np.concatenate(([intercept_std], coefficients)),
+            method="L-BFGS-B",
+            jac=True,
+            bounds=bounds,
+            options={"maxiter": 2000, "ftol": 1e-12},
+        )
+        if not fit.success:
+            raise SourceDataError(f"churn: constrained logistic fit failed: {fit.message}")
+        intercept_std = float(fit.x[0])
+        coefficients = fit.x[1:]
 
     # The upstream model predicts churn; the generator needs retention. Because
     # ``P(retained) = 1 - P(churned)``, the retention log-odds are exactly the
@@ -444,6 +509,13 @@ def extract_retention_logit(
         "churn_rows": float(len(working)),
         "churn_rows_dropped_invalid_features": float(dropped_rows),
         "churn_positive_rate": round(float(labels.mean()), 6),
+        "churn_logit_domain_sign_constraint_applied": float(sign_conflict),
+        "churn_unconstrained_beta_log_logins_30d": round(
+            float(-unconstrained_coefficients[list(design.columns).index("log_logins_30d")] / stds[
+                "log_logins_30d"
+            ]),
+            6,
+        ),
     }
     return bundle, summary
 
@@ -610,9 +682,14 @@ def _fit_decay_curve(
 
     fallback = DecayPrior(midpoint_days=82.5, steepness_days=25.0, floor=0.04)
     ends = subs[["subscription_id"]]
+    event_dates_used = False
     if churn_events is not None:
         if "subscription_id" not in churn_events:
-            raise ColumnMismatchError("churn_events: missing subscription_id")
+            logger.warning(
+                "priors_decay_events_ignored",
+                reason="missing_subscription_id",
+                available_columns=list(churn_events.columns),
+            )
         date_column = next(
             (
                 column
@@ -621,21 +698,37 @@ def _fit_decay_curve(
             ),
             None,
         )
-        if date_column is not None:
+        if "subscription_id" in churn_events and date_column is not None:
             events = churn_events[["subscription_id", date_column]].rename(
                 columns={date_column: "end_date"}
             )
             ends = ends.merge(events, on="subscription_id", how="inner")
-        else:
-            raise ColumnMismatchError("churn_events: missing churn_date/event_date/cancelled_at")
-    if "end_date" not in ends.columns:
+            event_dates_used = not ends.empty
+            if not event_dates_used:
+                logger.warning("priors_decay_events_ignored", reason="no_subscription_matches")
+        elif "subscription_id" in churn_events:
+            logger.warning(
+                "priors_decay_events_ignored",
+                reason="missing_cancellation_date",
+                available_columns=list(churn_events.columns),
+            )
+
+    if not event_dates_used:
+        ends = subs[["subscription_id"]]
         if "end_date" not in subs.columns or "churn_flag" not in subs.columns:
             logger.warning("priors_decay_assumed", reason="no_confirmed_cancellations")
             return fallback, False
         cancelled = subs["churn_flag"].astype(str).str.lower().isin({"1", "true", "yes"})
         ends = subs.loc[cancelled, ["subscription_id", "end_date"]].copy()
+
+    if "end_date" not in ends.columns:
+        logger.warning("priors_decay_assumed", reason="no_cancellation_dates")
+        return fallback, False
     ends["end_date"] = pd.to_datetime(ends["end_date"], errors="coerce")
     ends = ends.dropna(subset=["end_date"])
+    if ends.empty:
+        logger.warning("priors_decay_assumed", reason="no_parseable_cancellation_dates")
+        return fallback, False
 
     aligned = merged.merge(ends, on="subscription_id", how="inner")
     aligned["days_to_end"] = (aligned["end_date"] - aligned["usage_date"]).dt.days

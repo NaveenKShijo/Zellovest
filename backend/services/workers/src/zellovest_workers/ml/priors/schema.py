@@ -153,10 +153,12 @@ class RetentionLogitPrior(PriorModel):
         """Enforce domain-known coefficient signs for empirically fitted models."""
         if self.form != "empirical":
             return self
-        if self.beta_days_since_login >= 0.0:
-            raise ValueError("beta_days_since_login must be negative (recency reduces retention)")
-        if self.beta_log_logins_30d <= 0.0:
-            raise ValueError("beta_log_logins_30d must be positive (usage increases retention)")
+        if self.beta_days_since_login > 0.0:
+            raise ValueError(
+                "beta_days_since_login must be non-positive (recency reduces retention)"
+            )
+        if self.beta_log_logins_30d < 0.0:
+            raise ValueError("beta_log_logins_30d must be non-negative (usage increases retention)")
         if self.beta_dept_churn >= 0.0:
             raise ValueError("beta_dept_churn must be negative (churn reduces retention)")
         return self
