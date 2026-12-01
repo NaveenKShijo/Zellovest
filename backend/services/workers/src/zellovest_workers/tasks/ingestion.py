@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 from celery import Task
+from celery.exceptions import Retry
 from sqlalchemy import func, select
 from zellovest_shared.config import get_settings
 from zellovest_shared.db.core import Department, Employee, RampCard
@@ -57,6 +58,7 @@ from zellovest_shared.workers.gcs_writer import (
     write_records_gz,
 )
 from zellovest_shared.workers.okta_client import (
+    OktaAuthenticationError,
     OktaClient,
     PermanentOktaError,
     TransientOktaError,
@@ -402,7 +404,7 @@ def _refresh_okta_bearer_token(
             ConnectionStatus.EXPIRED,
             "Okta access token expired — reconnect the integration",
         )
-        raise PermanentOktaError("Okta Bearer token expired — Reconnect the integration")
+        raise OktaAuthenticationError("Okta Bearer token expired — Reconnect the integration")
     try:
         tokens = refresh_access_token(
             auth["domain"], client_id, client_secret, auth["refresh_token"]
@@ -415,7 +417,7 @@ def _refresh_okta_bearer_token(
             ConnectionStatus.REVOKED,
             f"Okta refresh rejected — reconnect required ({exc})",
         )
-        raise PermanentOktaError(
+        raise OktaAuthenticationError(
             "Okta refresh rejected — reconnect the integration in /integrations"
         ) from exc
     new_refresh = tokens["refresh_token"] or auth["refresh_token"]
@@ -1270,6 +1272,7 @@ def _poll_entity(
     settings = _settings()
     factory = get_session_factory()
     session = factory()
+    client: RampClient | None = None
     checkpoint = _get_checkpoint(session, sync_id or "") if sync_id else None
     try:
         if checkpoint is not None:
@@ -1338,7 +1341,7 @@ def _poll_entity(
                     error=str(dispatch_exc),
                 )
         return {"sync_id": sync_id, "pages": pages, "records": total_records, "keys": keys}
-    except (TransientRampError, RateLimitError, httpx.TimeoutException, httpx.ConnectError):
+    except (Retry, TransientRampError, RateLimitError, httpx.TimeoutException, httpx.ConnectError):
         raise
     except PermanentRampError as exc:
         if is_ramp_auth_failure(exc):
@@ -1393,6 +1396,8 @@ def _poll_entity(
         )
         raise
     finally:
+        if client is not None:
+            client.close()
         session.close()
 
 
@@ -1957,7 +1962,7 @@ def sync_okta_batch(
             last_cursor: str | None = None
             for entity in wanted:
                 entity_records = 0
-                next_cursor = cursor
+                next_cursor = cursor if entity == "logs" else None
                 while True:
                     try:
                         records, next_cursor = client.fetch_page(
@@ -1973,6 +1978,8 @@ def sync_okta_batch(
                         )
                         raise self.retry(exc=exc, countdown=exc.retry_after_seconds)
                     if not records:
+                        if entity == "logs" and next_cursor:
+                            last_cursor = next_cursor
                         break
                     key = write_records_gz(
                         records,
@@ -2033,29 +2040,36 @@ def sync_okta_batch(
             }
         finally:
             client.close()
-    except (TransientOktaError, OktaRateLimitError, httpx.TimeoutException, httpx.ConnectError):
+    except (Retry, TransientOktaError, OktaRateLimitError, httpx.TimeoutException, httpx.ConnectError):
         raise
     except PermanentOktaError as exc:
-        _mark_provider_status(
-            session,
-            tenant_id,
-            "okta",
-            ConnectionStatus.REVOKED,
-            f"Okta auth rejected — reconnect required ({exc})",
-        )
+        auth_failure = isinstance(exc, OktaAuthenticationError) or exc.status_code in (401, 403)
+        if auth_failure:
+            _mark_provider_status(
+                session,
+                tenant_id,
+                "okta",
+                ConnectionStatus.REVOKED,
+                "Okta authentication or access was rejected — reconnect required",
+            )
         if checkpoint is not None:
             try:
                 mark_checkpoint(
                     session, checkpoint, status=SyncStatus.FAILED,
-                    error_log="Okta auth rejected — reconnect the integration in /integrations",
+                    error_log=(
+                        "Okta auth rejected — reconnect the integration in /integrations"
+                        if auth_failure else f"Okta request rejected ({exc.status_code or 'unknown'})"
+                    ),
                 )
                 session.commit()
             except Exception:
                 session.rollback()
-        raise PermanentOktaError(
-            "Okta access token expired or revoked — "
-            "reconnect the integration in /integrations"
-        ) from exc
+        if auth_failure:
+            raise PermanentOktaError(
+                "Okta access token expired or rejected — "
+                "reconnect the integration in /integrations", status_code=exc.status_code,
+            ) from exc
+        raise
     except Exception as exc:
         if checkpoint is not None:
             try:

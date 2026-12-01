@@ -101,17 +101,30 @@ def build_passages(artifact: dict[str, Any], *, document_id: str) -> list[Passag
     """Build page-specific section parents and table-aware, source-located children."""
     extraction = artifact.get("extraction") or {}
     pages = extraction.get("pages") or []
-    if not pages and extraction.get("full_text"):
-        pages = [{"page_number": 1, "text": extraction["full_text"]}]
+    has_page_content = any(
+        str(page.get("text") or "").strip()
+        or any(
+            str(block.get("text") or "").strip() for block in page.get("text_blocks") or []
+        )
+        or any(table.get("data") for table in page.get("tables") or [])
+        for page in pages
+    )
+    if not has_page_content and str(extraction.get("full_text") or "").strip():
+        # Older Document AI artifacts can have full text but empty page anchors.
+        # Do not invent a page citation when a multi-page document lost its anchors.
+        page_number = pages[0].get("page_number") if len(pages) == 1 else None
+        pages = [{"page_number": page_number, "text": extraction["full_text"]}]
     # The fourth element holds a table header to repeat on every child fragment.
-    groups: list[tuple[str | None, list[tuple[int, str, list[float] | None, str | None]]]] = []
+    groups: list[
+        tuple[str | None, list[tuple[int | None, str, list[float] | None, str | None]]]
+    ] = []
     heading_pattern = re.compile(
         r"(?m)^[ \t]*((?:\d+(?:\.\d+)*[.)]?[ \t]+)?[A-Z][A-Z\d ,/&()'\u2019-]{3,90})[ \t]*$"
     )
     active_section: str | None = None
 
     def add_block(
-        section: str | None, page: int, text: str, bbox: list[float] | None,
+        section: str | None, page: int | None, text: str, bbox: list[float] | None,
         table_header: str | None = None,
     ) -> None:
         """Group adjacent section content within a bounded parent."""
@@ -143,7 +156,8 @@ def build_passages(artifact: dict[str, Any], *, document_id: str) -> list[Passag
         return width * height / ((box[2] - box[0]) * (box[3] - box[1])) >= 0.7
 
     for page_data in pages:
-        page = int(page_data.get("page_number") or 1)
+        page_value = page_data.get("page_number")
+        page = int(page_value) if page_value else None
         page_text = str(page_data.get("text") or "")
         tables = [table for table in page_data.get("tables") or [] if table.get("data")]
         table_boxes = [box for table in tables if (box := valid_bbox(table.get("bbox")))]
@@ -176,6 +190,7 @@ def build_passages(artifact: dict[str, Any], *, document_id: str) -> list[Passag
                 for match in heading_pattern.finditer(text):
                     add_block(active_section, page, text[cursor:match.start()].strip(), box)
                     active_section = match.group(1).strip()
+                    add_block(active_section, page, active_section, box)
                     cursor = match.end()
                 add_block(active_section, page, text[cursor:].strip(), box)
                 continue
@@ -211,6 +226,11 @@ def build_passages(artifact: dict[str, Any], *, document_id: str) -> list[Passag
                     Passage(point_id, parent_id, content, parent_text, page, section, bbox)
                 )
                 index += 1
+    if not passages and has_page_content and str(extraction.get("full_text") or "").strip():
+        # Some older artifacts contain unusable table structures alongside full text.
+        return build_passages(
+            {"extraction": {"full_text": extraction["full_text"]}}, document_id=document_id
+        )
     return passages
 
 

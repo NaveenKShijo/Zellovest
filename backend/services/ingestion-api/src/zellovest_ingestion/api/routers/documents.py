@@ -1440,16 +1440,17 @@ def _dispatch_document_cleanup(
     enqueued = False
 
     try:
-        from zellovest_workers.celery_app import celery_app
+        from zellovest_ingestion.services.task_queue import enqueue_task
 
-        celery_app.send_task(
+        enqueue_task(
             DOCUMENT_PURGE_TASK_NAME,
-            kwargs={
+            {
                 "tenant_id": tenant_id,
                 "upload_id": str(upload_id),
                 "gcs_keys": sorted_keys,
                 "structured_ids": str_ids,
             },
+            queue="ingestion_tasks",
         )
         enqueued = True
         logger.info(
@@ -2181,9 +2182,13 @@ async def commit_contract_review(
             error_class=type(exc).__name__,
         )
     try:
-        from zellovest_workers.tasks.ap_audit import reconcile_vendor
+        from zellovest_ingestion.services.task_queue import enqueue_task
 
-        reconcile_vendor.delay(tenant_id=upload_tenant_id, vendor_id=str(contract.vendor_id))
+        enqueue_task(
+            "zellovest.workers.tasks.ap_audit.reconcile_vendor",
+            {"tenant_id": upload_tenant_id, "vendor_id": str(contract.vendor_id)},
+            queue="analytics_tasks",
+        )
         logger.info(
             "contract_commit_vendor_reconcile_enqueued",
             tenant_id=upload_tenant_id,
@@ -2499,31 +2504,26 @@ async def commit_invoice_review(
         line_count=len(body.line_items),
     )
     try:
-        from zellovest_workers.tasks.ap_audit import reconcile_invoice
+        from zellovest_ingestion.services.task_queue import enqueue_task
 
-        task_result = reconcile_invoice.delay(
-            tenant_id=upload.tenant_id,
-            invoice_id=str(invoice.id),
+        task_id = enqueue_task(
+            "zellovest.workers.tasks.ap_audit.reconcile_invoice",
+            {"tenant_id": upload.tenant_id, "invoice_id": str(invoice.id)},
+            queue="analytics_tasks",
         )
         logger.info(
             "invoice_reconciliation_enqueued",
             tenant_id=upload.tenant_id,
             invoice_id=str(invoice.id),
-            task_id=str(task_result.id),
+            task_id=task_id,
         )
     except Exception as exc:
         logger.warning(
-            "invoice_reconciliation_enqueue_failed_running_synchronously",
+            "invoice_reconciliation_enqueue_failed",
             tenant_id=upload.tenant_id,
             invoice_id=str(invoice.id),
             error_class=type(exc).__name__,
         )
-        try:
-            from zellovest_workers.tasks.ap_audit import reconcile_invoice
-
-            reconcile_invoice(upload.tenant_id, str(invoice.id))
-        except Exception as sync_exc:
-            logger.error("invoice_sync_reconciliation_failed", error=str(sync_exc))
     return InvoiceReviewCommitResponse(
         document_id=document_id,
         invoice_id=invoice.id,

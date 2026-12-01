@@ -22,6 +22,16 @@ from zellovest_workers.celery_app import QUEUE_DOCUMENTS, celery_app
 logger = get_logger(__name__)
 
 
+def _can_retry_index_failure(upload: Any, retry_failed: bool) -> bool:
+    """Allow explicit recovery only for uploads failed by the indexer itself."""
+    return bool(
+        retry_failed
+        and upload is not None
+        and upload.status == DbUploadStatus.FAILED
+        and str(upload.error or "").startswith("RAG indexing failed (")
+    )
+
+
 def document_source_version(document: Any, artifact: Any, vendor_name: str | None) -> str:
     """Fingerprint index-relevant database metadata for backfill reconciliation."""
     values = {
@@ -101,6 +111,7 @@ class _DocumentIndexTask(Task):
 )
 def index_document_task(
     self: Task, tenant_id: str, document_id: str, collection: str | None = None,
+    retry_failed: bool = False,
 ) -> dict[str, Any]:
     """Index extracted passages for any uploaded document, retrying failures."""
     try:
@@ -124,7 +135,8 @@ def index_document_task(
         if upload_id is None:
             return {"status": "skipped", "reason": "document has no extraction artifact"}
         upload_check = session.get(UploadRow, upload_id)
-        if upload_check is not None and upload_check.status == DbUploadStatus.FAILED:
+        if (upload_check is not None and upload_check.status == DbUploadStatus.FAILED
+                and not _can_retry_index_failure(upload_check, retry_failed)):
             logger.info("rag_index_skip_failed", upload_id=str(upload_id))
             return {"status": "skipped", "reason": "upload already marked failed"}
         # Lock the same row that deletion and concurrent document updates modify.
@@ -137,7 +149,8 @@ def index_document_task(
         if upload_id is None:
             return {"status": "skipped", "reason": "document has no extraction artifact"}
         upload_check = session.get(UploadRow, upload_id, populate_existing=True)
-        if upload_check is not None and upload_check.status == DbUploadStatus.FAILED:
+        if (upload_check is not None and upload_check.status == DbUploadStatus.FAILED
+                and not _can_retry_index_failure(upload_check, retry_failed)):
             return {"status": "skipped", "reason": "upload already marked failed"}
         vendor_id = str(document.vendor_id) if document.vendor_id else None
         filename = document.filename
@@ -172,10 +185,15 @@ def index_document_task(
             )
         except VoyageRateLimitError as exc:
             raise self.retry(exc=exc, countdown=exc.retry_after_seconds) from exc
-        if collection is None and upload_check is not None and upload_check.tenant_id == tenant_id:
-            if upload_check.status != DbUploadStatus.FAILED:
-                upload_check.status = DbUploadStatus.COMPLETED
-                upload_check.error = None
+        if (
+            collection is None
+            and upload_check is not None
+            and upload_check.tenant_id == tenant_id
+            and (upload_check.status != DbUploadStatus.FAILED
+                 or _can_retry_index_failure(upload_check, retry_failed))
+        ):
+            upload_check.status = DbUploadStatus.COMPLETED
+            upload_check.error = None
         session.commit()
     logger.info(
         "rag_index_task_completed",

@@ -18,6 +18,7 @@ carries the ``after`` cursor).
 """
 
 import re
+import time
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlparse
 
@@ -56,6 +57,10 @@ class PermanentOktaError(OktaError):
     """Permanent Okta error (4xx except 429, e.g. 401 bad token) — do not retry."""
 
     pass
+
+
+class OktaAuthenticationError(PermanentOktaError):
+    """Authentication or token refresh failed and requires reconnection."""
 
 
 def parse_next_after(link_header: str | None) -> str | None:
@@ -131,10 +136,14 @@ class OktaClient:
             raise TransientOktaError(f"Okta connection error: {exc}") from exc
 
         if resp.status_code == 429:
-            retry_after = int(
-                resp.headers.get("x-rate-limit-reset")
-                or resp.headers.get("Retry-After", "60")
-            )
+            try:
+                reset = resp.headers.get("x-rate-limit-reset")
+                retry_after = (
+                    max(1, int(reset) - int(time.time()) + 1)
+                    if reset else max(1, int(resp.headers.get("Retry-After", "60")))
+                )
+            except (TypeError, ValueError):
+                retry_after = 60
             logger.warning("okta_rate_limited", url=url, retry_after=retry_after)
             raise RateLimitError("Okta rate limit", retry_after_seconds=retry_after)
 
@@ -144,7 +153,10 @@ class OktaClient:
 
         if 400 <= resp.status_code < 500:
             logger.warning("okta_client_error", url=url, status=resp.status_code)
-            raise PermanentOktaError(f"Okta client error: {resp.status_code} - {resp.text}")
+            raise PermanentOktaError(
+                f"Okta client error: {resp.status_code} - {resp.text}",
+                status_code=resp.status_code,
+            )
 
         return resp.json(), parse_next_after(resp.headers.get("Link"))
 

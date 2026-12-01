@@ -143,6 +143,22 @@ class DocumentAIClient(Protocol):
         ...
 
 
+def _anchor_text(anchor: Any, document_text: str) -> str:
+    """Resolve a Document AI text anchor against the document's full text."""
+    if anchor is None:
+        return ""
+    content = getattr(anchor, "content", "") or ""
+    if content:
+        return str(content)
+    parts = []
+    for segment in getattr(anchor, "text_segments", ()):
+        start = int(getattr(segment, "start_index", 0) or 0)
+        end = int(getattr(segment, "end_index", 0) or 0)
+        if 0 <= start < end <= len(document_text):
+            parts.append(document_text[start:end])
+    return "".join(parts)
+
+
 class RealDocumentAIClient:
     """Real Document AI client backed by ``google-cloud-documentai``."""
 
@@ -202,6 +218,7 @@ class RealDocumentAIClient:
 
         result = client.process_document(request=request)
         document = result.document
+        document_text = document.text or ""
 
         def _bbox(
             poly: Any,
@@ -244,14 +261,10 @@ class RealDocumentAIClient:
                     "page_number": page_number,
                     # Page has no "text" field; the page-level layout anchor
                     # carries the full page text.
-                    "text": (
-                        page.layout.text_anchor.content or ""
-                        if page.layout is not None
-                        else ""
-                    ),
+                    "text": _anchor_text(getattr(page.layout, "text_anchor", None), document_text),
                     "blocks": [
                         {
-                            "text": block.layout.text_anchor.content or "",
+                            "text": _anchor_text(block.layout.text_anchor, document_text),
                             "confidence": block.layout.confidence,
                             "bounding_box": _bbox(
                                 block.layout.bounding_poly, width, height
@@ -261,7 +274,7 @@ class RealDocumentAIClient:
                     ],
                     "paragraphs": [
                         {
-                            "text": paragraph.layout.text_anchor.content or "",
+                            "text": _anchor_text(paragraph.layout.text_anchor, document_text),
                             "confidence": paragraph.layout.confidence,
                         }
                         for paragraph in page.paragraphs
@@ -273,14 +286,14 @@ class RealDocumentAIClient:
                             # matches the PDFPlumber row contract.
                             "header_rows": [
                                 [
-                                    cell.layout.text_anchor.content or ""
+                                    _anchor_text(cell.layout.text_anchor, document_text)
                                     for cell in row.cells
                                 ]
                                 for row in table.header_rows
                             ],
                             "body_rows": [
                                 [
-                                    cell.layout.text_anchor.content or ""
+                                    _anchor_text(cell.layout.text_anchor, document_text)
                                     for cell in row.cells
                                 ]
                                 for row in table.body_rows
@@ -310,7 +323,7 @@ class RealDocumentAIClient:
             )
 
         return {
-            "text": document.text or "",
+            "text": document_text,
             "pages": pages_payload,
             "entities": entities_payload,
         }
@@ -573,7 +586,7 @@ def extract_ocr(
         for table_data in page_data.get("tables", []):
             tables.append(
                 TableExtraction(
-                    data=table_data.get("body_rows", []),
+                    data=table_data.get("header_rows", []) + table_data.get("body_rows", []),
                     bbox=[0, 0, 0, 0],  # Document AI doesn't always return table bbox
                     page_number=page_number,
                 )

@@ -30,9 +30,11 @@ x-app-env: &app-env
 # GOOGLE_APPLICATION_CREDENTIALS_HOST in backend/.env (host path).
 x-gcp-credentials: &gcp-credentials
   - type: bind
-    source: ${GOOGLE_APPLICATION_CREDENTIALS_HOST:-./secrets/gcp-sa.json}
+    source: ${GOOGLE_APPLICATION_CREDENTIALS_HOST:-./secrets/service-account.json}
     target: /run/secrets/gcp-sa.json
     read_only: true
+    bind:
+      create_host_path: false
 
 services:
   # Public ingress. DNS for APP_DOMAIN must point at this VM, and GCP firewall

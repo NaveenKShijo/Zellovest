@@ -1,10 +1,14 @@
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from zellovest_shared.db.models import EntityType, SyncMode
-from zellovest_shared.db.repository import acreate_pending_checkpoint
+from zellovest_shared.db.models import EntityType, SyncMode, SyncStatus
+from zellovest_shared.db.repository import acreate_pending_checkpoint, amark_checkpoint
 from zellovest_shared.logging_conf import get_logger
+
+from zellovest_ingestion.services.task_queue import enqueue_task
 
 """Pull-sync task dispatcher (Ramp + Google Drive + Okta batch).
 
@@ -49,6 +53,22 @@ _OKTA_ENTITIES = frozenset({"users", "apps", "logs"})
 
 DEFAULT_BACKFILL_MONTHS = 12
 
+
+async def _publish_checkpoint(
+    session: AsyncSession, checkpoint: Any, send: Callable[..., str], *args: Any,
+) -> str:
+    """Commit the checkpoint before dispatch and mark it failed if publishing fails."""
+    await session.commit()
+    try:
+        return send(*args)
+    except Exception as exc:
+        await amark_checkpoint(
+            session, checkpoint, status=SyncStatus.FAILED,
+            error_log=f"Could not enqueue sync task: {type(exc).__name__}",
+        )
+        await session.commit()
+        raise
+
 def _default_date_from() -> str:
     return (datetime.now(UTC).date() - timedelta(days=365)).isoformat()
 
@@ -69,18 +89,11 @@ def _enqueue(source: str, entity: str, kwargs: dict) -> str:
         raise ValueError(f"Pull sync not supported for source: {source} (ramp only)")
     if entity not in _RAMP_ENTITIES:
         raise ValueError(f"Unknown Ramp entity: {entity}")
-    from zellovest_workers.tasks.ingestion import (
-        sync_ramp_bills,
-        sync_ramp_card_transactions,
-    )
-
     registry = {
-        "card_transactions": sync_ramp_card_transactions,
-        "bills": sync_ramp_bills,
+        "card_transactions": "zellovest.workers.tasks.ingestion.sync_ramp_card_transactions",
+        "bills": "zellovest.workers.tasks.ingestion.sync_ramp_bills",
     }
-
-    async_result = registry[entity].delay(**kwargs)
-    return str(async_result.id)
+    return enqueue_task(registry[entity], kwargs, queue="ingestion_tasks")
 
 
 async def dispatch_sync_task(   # ramp dispatch sync
@@ -131,7 +144,7 @@ async def dispatch_sync_task(   # ramp dispatch sync
         logger.info("dispatch_sync_deduped", tenant_id=tenant_id, sync_id=str(checkpoint.sync_id))
         return checkpoint.sync_id, f"existing:{checkpoint.sync_id}", False
 
-    task_id = _enqueue(source, entity, {
+    task_id = await _publish_checkpoint(session, checkpoint, _enqueue, source, entity, {
         "tenant_id": tenant_id,
         "cursor": cursor,
         "sync_id": str(checkpoint.sync_id),
@@ -155,10 +168,7 @@ def _enqueue_drive(kwargs: dict) -> str:
     (queue ``ingestion_tasks`` via the ``ingestion.*`` route wildcard) pages
     Drive from the checkpoint cursor and fans files out to ``document_tasks``.
     """
-    from zellovest_workers.celery_app import celery_app
-
-    async_result = celery_app.send_task(DRIVE_SYNC_TASK_NAME, kwargs=kwargs)
-    task_id = str(async_result.id)
+    task_id = enqueue_task(DRIVE_SYNC_TASK_NAME, kwargs, queue="ingestion_tasks")
     logger.info(
         "drive_task_enqueued_redis",
         tenant_id=kwargs.get("tenant_id"),
@@ -244,7 +254,7 @@ async def dispatch_drive_sync(
         )
         return checkpoint.sync_id, f"existing:{checkpoint.sync_id}", False
 
-    task_id = _enqueue_drive({
+    task_id = await _publish_checkpoint(session, checkpoint, _enqueue_drive, {
         "tenant_id": tenant_id,
         "cursor": effective_cursor,
         "sync_id": str(checkpoint.sync_id),
@@ -262,10 +272,7 @@ async def dispatch_drive_sync(
 
 def _enqueue_okta(kwargs: dict) -> str:
     """Enqueue the Okta batch-pull task by name (no hard worker import)."""
-    from zellovest_workers.celery_app import celery_app
-
-    async_result = celery_app.send_task(OKTA_SYNC_TASK_NAME, kwargs=kwargs)
-    return str(async_result.id)
+    return enqueue_task(OKTA_SYNC_TASK_NAME, kwargs, queue="ingestion_tasks")
 
 
 async def dispatch_okta_sync(
@@ -295,18 +302,20 @@ async def dispatch_okta_sync(
     if unknown:
         raise ValueError(f"Unknown Okta entities: {unknown}")
 
+    explicit = bool(since or until)
     effective_cursor = cursor
-    if effective_cursor is None:
+    if effective_cursor is None and not explicit:
         effective_cursor = await aget_latest_success_cursor(
             session, tenant_id=tenant_id, entity=EntityType.EVENTS
         )
 
-    explicit = bool(since or until)
     mode = SyncMode.BACKFILL if explicit else SyncMode.INCREMENTAL
     if mode == SyncMode.BACKFILL:
-        until = until or _today_str()
+        until = until or datetime.now(UTC).isoformat().replace("+00:00", "Z")
         # since default: 12-mo ISO-8601; Okta logs wants full timestamp
-        since = since or (datetime.now(UTC) - timedelta(days=365)).isoformat() + "Z"
+        since = since or (
+            (datetime.now(UTC) - timedelta(days=365)).isoformat().replace("+00:00", "Z")
+        )
 
     checkpoint, created = await acreate_pending_checkpoint(
         session,
@@ -326,7 +335,7 @@ async def dispatch_okta_sync(
         )
         return checkpoint.sync_id, f"existing:{checkpoint.sync_id}", False
 
-    task_id = _enqueue_okta({
+    task_id = await _publish_checkpoint(session, checkpoint, _enqueue_okta, {
         "tenant_id": tenant_id,
         "entities": wanted,
         "cursor": effective_cursor,

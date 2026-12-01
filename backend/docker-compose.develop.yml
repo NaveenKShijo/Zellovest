@@ -29,9 +29,11 @@ x-services-source: &services-source
 
 x-gcp-credentials: &gcp-credentials
   type: bind
-  source: ${GOOGLE_APPLICATION_CREDENTIALS_HOST:-./secrets/gcp-sa.json}
+  source: ${GOOGLE_APPLICATION_CREDENTIALS_HOST:-./secrets/service-account.json}
   target: /run/secrets/gcp-sa.json
   read_only: true
+  bind:
+    create_host_path: false
 
 # Use Python's standard library so the worker image does not need extra dev
 # dependencies. CELERY_COMMAND is set separately on each worker/beat service.
@@ -56,12 +58,18 @@ x-celery-reloader-command: &celery-reloader-command
         roots = (Path("/app/shared/src"), Path("/app/services"))
         files = []
         for root in roots:
-            for path in root.rglob("*.py"):
-                try:
-                    stat = path.stat()
-                except FileNotFoundError:
-                    continue
-                files.append((str(path), stat.st_mtime_ns, stat.st_size))
+            for directory, subdirs, names in os.walk(root):
+                subdirs[:] = [name for name in subdirs if not name.startswith(".")
+                              and name not in {"__pycache__", "build", "dist", "node_modules"}]
+                for name in names:
+                    if not name.endswith(".py"):
+                        continue
+                    path = Path(directory) / name
+                    try:
+                        stat = path.stat()
+                    except FileNotFoundError:
+                        continue
+                    files.append((str(path), stat.st_mtime_ns, stat.st_size))
         return tuple(sorted(files))
 
     def stop_child(child):

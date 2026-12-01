@@ -14,6 +14,7 @@ from __future__ import annotations
 import gzip
 import importlib.util
 import json
+from pathlib import Path
 from typing import Any
 
 from zellovest_shared.logging_conf import get_logger
@@ -73,6 +74,12 @@ def make_storage_client(project: str | None):
         credentials_path = ""
 
     if credentials_path:
+        if Path(credentials_path).is_dir():
+            raise ValueError(
+                "GOOGLE_APPLICATION_CREDENTIALS points to a directory; configure it "
+                "to the service-account JSON file. In Docker Compose, set "
+                "GOOGLE_APPLICATION_CREDENTIALS_HOST to the host-side JSON file path."
+            )
         credentials = service_account.Credentials.from_service_account_file(
             credentials_path
         )

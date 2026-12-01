@@ -6,36 +6,28 @@ worker task); Okta has no pull-sync endpoint. Pull sync exists only for Ramp
 see ``sync_dispatcher.dispatch_drive_sync``).
 """
 
-import json
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
-
 from zellovest_shared.db.models import EntityType, SyncMode
 from zellovest_shared.db.repository import acreate_pending_checkpoint
 from zellovest_shared.logging_conf import get_logger
 from zellovest_shared.schemas.webhooks import OktaSignal
 
+from zellovest_ingestion.services.task_queue import enqueue_task
+
 logger = get_logger(__name__)
 
 
 def _enqueue(task_name: str, kwargs: dict) -> str:
-    """Lazy-import Celery tasks to avoid control-plane/worker import cycles."""
-    from zellovest_workers.tasks.ingestion import (
-        handle_ramp_webhook_event,
-        sync_okta_license_usage,
-        sync_ramp_bills,
-        sync_ramp_card_transactions,
-    )
-
+    """Send webhook tasks by name without importing the worker package."""
     registry = {
-        "ramp_webhook": handle_ramp_webhook_event,
-        "ramp_card_transactions": sync_ramp_card_transactions,
-        "ramp_bills": sync_ramp_bills,
-        "okta_license_usage": sync_okta_license_usage,
+        "ramp_webhook": "zellovest.workers.tasks.ingestion.handle_ramp_webhook_event",
+        "ramp_card_transactions": "zellovest.workers.tasks.ingestion.sync_ramp_card_transactions",
+        "ramp_bills": "zellovest.workers.tasks.ingestion.sync_ramp_bills",
+        "okta_license_usage": "zellovest.workers.tasks.ingestion.sync_okta_license_usage",
     }
-    async_result = registry[task_name].delay(**kwargs)
-    return str(async_result.id)
+    return enqueue_task(registry[task_name], kwargs, queue="ingestion_tasks")
 
 
 async def dispatch_ramp_webhook(
@@ -68,7 +60,9 @@ async def dispatch_ramp_webhook(
             "sync_id": str(checkpoint.sync_id),
         },
     )
-    logger.info("dispatch_ramp_webhook_enqueued", tenant_id=tenant_id, event_id=event_id, task_id=task_id)
+    logger.info(
+        "dispatch_ramp_webhook_enqueued", tenant_id=tenant_id, event_id=event_id, task_id=task_id
+    )
     return checkpoint.sync_id, task_id, True
 
 
