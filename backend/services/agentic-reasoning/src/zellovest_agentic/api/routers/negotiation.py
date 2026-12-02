@@ -474,7 +474,7 @@ async def list_upcoming_renewals(
         # 1. Query live contracts from DB
         query = (
             select(Contract, Vendor)
-            .outerjoin(Vendor, Contract.vendor_id == Vendor.id)
+            .outerjoin(Vendor, (Contract.vendor_id == Vendor.id) & (Vendor.tenant_id == Contract.tenant_id))
             .where(
                 Contract.tenant_id == resolved_tenant,
                 Contract.status == ContractStatus.ACTIVE,
@@ -501,32 +501,23 @@ async def list_upcoming_renewals(
             if ren_date < today - timedelta(days=30):
                 continue
 
-            notice_period = contract.notice_period_days if contract.notice_period_days is not None else 30
-            notice_date = ren_date - timedelta(days=notice_period)
+            notice_period = contract.notice_period_days
+            notice_date = ren_date - timedelta(days=notice_period) if notice_period is not None else None
             days_to_renewal = (ren_date - today).days
-            days_to_notice = (notice_date - today).days
-            card_badge = _calculate_urgency_badge(days_to_notice, days_to_renewal)
-            is_notice_active = (days_to_notice <= 0 and days_to_renewal >= 0)
+            days_to_notice = (notice_date - today).days if notice_date else None
+            card_badge = _calculate_urgency_badge(days_to_renewal, days_to_renewal)
+            is_notice_active = contract.auto_renew and days_to_notice is not None and days_to_notice < 0 and days_to_renewal >= 0
 
             vendor_name = vendor.name if vendor else "Unknown Vendor"
 
-            # 2. Query real spend from ContractTermsVersion or Invoice
-            terms_stmt = select(func.sum(ContractTermsVersion.unit_price * func.coalesce(ContractTermsVersion.qty_min, 1))).where(
-                ContractTermsVersion.contract_id == contract.id
-            )
-            terms_res = await session.execute(terms_stmt)
-            total_terms = terms_res.scalar()
-            if total_terms and float(total_terms) > 0:
-                annual_spend = round(float(total_terms), 2)
-            else:
-                inv_stmt = select(func.sum(Invoice.total_amount)).where(Invoice.contract_id == contract.id)
-                inv_res = await session.execute(inv_stmt)
-                inv_total = inv_res.scalar()
-                annual_spend = round(float(inv_total * 4), 2) if inv_total else 50000.0
+            # Annual spend is not reliably derivable from versioned prices alone.
+            annual_spend = None
 
             leverage_points = []
             if contract.auto_renew:
-                if days_to_notice <= 0:
+                if days_to_notice is None:
+                    leverage_points.append("Notice period unavailable; review the contract promptly")
+                elif days_to_notice <= 0:
                     leverage_points.append(
                         f"Notice deadline passed ({abs(days_to_notice)}d ago) — confirm waiver before auto-renewal locks in"
                     )
@@ -540,6 +531,7 @@ async def list_upcoming_renewals(
             # 3. Query real AP audit discrepancies from ReconciliationException
             exc_stmt = select(ReconciliationException).where(
                 ReconciliationException.contract_id == contract.id,
+                ReconciliationException.tenant_id == resolved_tenant,
                 ReconciliationException.status == ExceptionStatus.OPEN,
             )
             exc_res = await session.execute(exc_stmt)
@@ -547,7 +539,7 @@ async def list_upcoming_renewals(
             for ex in open_exceptions:
                 if ex.variance_amount and float(ex.variance_amount) > 0:
                     leverage_points.append(
-                        f"AP Audit Discrepancy: ${float(ex.variance_amount):,.2f} overbilled on previous invoice ({ex.rule_type.value})"
+                        f"Open AP audit discrepancy: ${float(ex.variance_amount):,.2f} variance ({ex.rule_type.value}); investigate before claiming a credit"
                     )
 
             if contract.termination_clause:
@@ -556,31 +548,18 @@ async def list_upcoming_renewals(
             # 4. Live Utilization & Owner assignment (no hardcoded stubs)
             util = await acompute_vendor_utilization(session, resolved_tenant, contract.vendor_id)
             utilization_pct = util["utilization_pct"]
-            if util["has_forecast"] and util["forecast_recommended_seats"] < util["forecast_current_seats"]:
-                seat_cut = util["forecast_current_seats"] - util["forecast_recommended_seats"]
-                leverage_points.append(
-                    f"Seat forecast recommends {util['forecast_recommended_seats']} seats (-{seat_cut} vs current {util['forecast_current_seats']}), saving ~${util['forecast_savings_estimate']:,.0f}/yr"
-                )
-            elif util["idle_seats"] > 0:
-                leverage_points.append(
-                    f"Telemetry shows {util['idle_seats']} unused seats across {util['purchased_seats']} assigned"
-                )
-
-            assigned_owner = (
-                vendor.contact_name
-                if vendor and getattr(vendor, "contact_name", None)
-                else "Procurement Team"
-            )
-
-            # Determine workflow status based on countdown
-            if days_to_notice <= 0:
-                c_status = "agent_preparing"
-            elif days_to_notice <= 15:
-                c_status = "negotiation_ready"
-            elif days_to_notice <= 45:
-                c_status = "investigating"
+            if util.get("has_telemetry") and util["active_users_30d"] > 0:
+                if util["idle_seats"] > 0:
+                    leverage_points.append(
+                        f"Vendor-wide telemetry indicates {util['idle_seats']} potentially idle seats; verify product allocation"
+                    )
             else:
-                c_status = "unreviewed"
+                utilization_pct = None
+
+            assigned_owner = "Procurement Team"
+
+            # Deadlines do not establish workflow status.
+            c_status = "unreviewed"
 
             items.append(
                 UpcomingRenewalResponse(
@@ -591,13 +570,13 @@ async def list_upcoming_renewals(
                     vendor_name=vendor_name,
                     product_name=contract.title or "SaaS Subscription",
                     annual_spend=annual_spend,
-                    spend_yoy_pct=8.0,
+                    spend_yoy_pct=None,
                     renewal_date=ren_date.isoformat(),
                     days_until_renewal=days_to_renewal,
                     badge=card_badge,
                     auto_renew=contract.auto_renew,
                     notice_period_days=notice_period,
-                    notice_deadline_date=notice_date.isoformat(),
+                    notice_deadline_date=notice_date.isoformat() if notice_date else None,
                     days_until_notice_deadline=days_to_notice,
                     is_notice_window_active=is_notice_active,
                     utilization_pct=utilization_pct,

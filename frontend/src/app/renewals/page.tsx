@@ -6,6 +6,7 @@ import { UpcomingRenewal, RenewalBadgeUrgency } from '@/types';
 import { RenewalKPIsBar } from '@/components/renewals/RenewalKPIsBar';
 import { RenewalTimelineFilter } from '@/components/renewals/RenewalTimelineFilter';
 import { RenewalTimelineCard } from '@/components/renewals/RenewalTimelineCard';
+import { priorityForRenewal } from '@/lib/renewalPriority';
 import { RenewalLeverageModal } from '@/components/renewals/RenewalLeverageModal';
 import { useAuth } from '@/contexts/AuthContext';
 import { useApi } from '@/lib/api';
@@ -146,7 +147,7 @@ export default function RenewalsPage() {
       }
 
       return true;
-    });
+    }).sort((a, b) => priorityForRenewal(a).rank - priorityForRenewal(b).rank || Math.min(a.daysUntilRenewal, a.autoRenew ? a.daysUntilNoticeDeadline ?? Infinity : Infinity) - Math.min(b.daysUntilRenewal, b.autoRenew ? b.daysUntilNoticeDeadline ?? Infinity : Infinity) || a.daysUntilRenewal - b.daysUntilRenewal || a.vendorName.localeCompare(b.vendorName));
   }, [renewals, searchQuery, selectedBadge, autoRenewOnly]);
 
   const handleOpenDossier = (renewal: UpcomingRenewal) => {
@@ -219,7 +220,8 @@ export default function RenewalsPage() {
         onAutoRenewOnlyChange={setAutoRenewOnly}
       />
 
-      {/* 3. Chronological Renewal Cards */}
+      <div><h2 style={{ fontSize: 18, fontWeight: 700 }}>Prioritized renewals</h2><p style={{ color: 'var(--text-secondary)', fontSize: 13 }}>Ordered by notice deadline and renewal timing. Review unknown notice terms promptly.</p></div>
+      {/* Prioritized renewal cards */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
         {isLoading && renewals.length === 0 ? (
           <div
@@ -251,18 +253,21 @@ export default function RenewalsPage() {
           >
             <div style={{ fontSize: '38px', marginBottom: '12px' }}>📅</div>
             <p style={{ fontSize: '16px', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '4px' }}>
-              No Renewals Found
+              {loadError ? 'Renewals unavailable' : 'No Renewals Found'}
             </p>
-            <p style={{ fontSize: '13px' }}>No contracts match the selected countdown horizon or filter parameters.</p>
+            <p style={{ fontSize: '13px' }}>{loadError ? 'Retry the request to see renewal priorities.' : 'No contracts match the selected countdown horizon or filter parameters.'}</p>
           </div>
         ) : (
           filteredRenewals.map((r) => (
+            <React.Fragment key={r.id}>
+            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--color-brand)' }}>{priorityForRenewal(r).label} ? {priorityForRenewal(r).reason}</div>
             <RenewalTimelineCard
               key={r.id}
               renewal={r}
               onOpenDossier={handleOpenDossier}
               onLaunchAgent={handleLaunchRenewalAgent}
             />
+            </React.Fragment>
           ))
         )}
       </div>

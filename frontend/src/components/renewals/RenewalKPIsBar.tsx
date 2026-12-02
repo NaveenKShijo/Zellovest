@@ -8,7 +8,7 @@ interface RenewalKPIsBarProps {
 }
 
 export function RenewalKPIsBar({ renewals }: RenewalKPIsBarProps) {
-  const totalExpiringArr = renewals.reduce((acc, r) => acc + r.annualSpend, 0);
+  const totalExpiringArr = renewals.reduce((acc, r) => acc + (r.annualSpend ?? 0), 0);
   const autoRenewCount = renewals.filter((r) => r.autoRenew).length;
   const urgentCount = renewals.filter((r) => r.daysUntilRenewal <= 45).length;
   const activeNoticeWindowCount = renewals.filter((r) => r.isNoticeWindowActive).length;
@@ -63,7 +63,7 @@ export function RenewalKPIsBar({ renewals }: RenewalKPIsBarProps) {
           </div>
         </div>
         <div style={{ fontSize: '26px', fontWeight: 700, color: 'var(--text-primary)', letterSpacing: '-0.5px' }}>
-          {formatCurrency(totalExpiringArr)}
+          {renewals.some((r) => r.annualSpend != null) ? formatCurrency(totalExpiringArr) : "Not available"}
         </div>
         <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '4px' }}>
           Across {renewals.length} upcoming vendor renewals
@@ -161,7 +161,7 @@ export function RenewalKPIsBar({ renewals }: RenewalKPIsBarProps) {
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
           <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-secondary)' }}>
-            Active Notice Windows
+            Passed Notice Deadlines
           </span>
           <div
             style={{
@@ -184,10 +184,10 @@ export function RenewalKPIsBar({ renewals }: RenewalKPIsBarProps) {
           </div>
         </div>
         <div style={{ fontSize: '26px', fontWeight: 700, color: 'var(--text-primary)', letterSpacing: '-0.5px' }}>
-          {activeNoticeWindowCount} Open
+          {activeNoticeWindowCount} Passed
         </div>
         <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '4px' }}>
-          Within contractual 30-60d termination window
+          Review remaining options
         </div>
       </div>
     </div>

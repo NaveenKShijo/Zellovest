@@ -80,15 +80,15 @@ class UpcomingRenewalResponse(BaseModel):
     vendor_id: str
     vendor_name: str
     product_name: str
-    annual_spend: float
-    spend_yoy_pct: float
+    annual_spend: float | None
+    spend_yoy_pct: float | None
     renewal_date: str
     days_until_renewal: int
     badge: str  # '30d' | '60d' | '90d' | '120d' | 'future'
     auto_renew: bool
-    notice_period_days: int
-    notice_deadline_date: str
-    days_until_notice_deadline: int
+    notice_period_days: int | None
+    notice_deadline_date: str | None
+    days_until_notice_deadline: int | None
     is_notice_window_active: bool
     utilization_pct: float | None = None
     assigned_owner: str

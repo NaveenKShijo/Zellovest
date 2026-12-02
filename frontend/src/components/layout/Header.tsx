@@ -142,7 +142,7 @@ export function Header() {
     if (renewalResult.status === 'fulfilled') {
       renewalResult.value
         .filter((renewal) => renewal.daysUntilRenewal <= 30 || renewal.isNoticeWindowActive)
-        .sort((a, b) => Math.min(a.daysUntilRenewal, a.daysUntilNoticeDeadline) - Math.min(b.daysUntilRenewal, b.daysUntilNoticeDeadline))
+        .sort((a, b) => Math.min(a.daysUntilRenewal, a.daysUntilNoticeDeadline ?? Infinity) - Math.min(b.daysUntilRenewal, b.daysUntilNoticeDeadline ?? Infinity))
         .slice(0, 5)
         .forEach((renewal) => {
           if (!nextActions.some((a) => a.id.includes(renewal.contractId))) {
@@ -321,7 +321,7 @@ function renewalAction(renewal: UpcomingRenewal): HeaderAction {
     detail: renewal.isNoticeWindowActive ? `Notice window is open · deadline ${renewal.noticeDeadlineDate}` : `Renewal date ${renewal.renewalDate}`,
     href: `/renewals?search=${encodeURIComponent(renewal.vendorName)}`,
     kind: 'renewal',
-    urgency: Math.min(days, renewal.daysUntilNoticeDeadline),
+    urgency: Math.min(days, renewal.daysUntilNoticeDeadline ?? Infinity),
   };
 }
 

@@ -110,7 +110,7 @@ export function RenewalTimelineCard({
               }}
             >
               <span>⚠️</span>
-              Auto-Renews ({renewal.noticePeriodDays}d Notice Required)
+              Auto-renews {renewal.noticePeriodDays == null ? "? notice period unavailable" : `(${renewal.noticePeriodDays}d notice)`}
             </span>
           ) : (
             <span
@@ -154,10 +154,10 @@ export function RenewalTimelineCard({
             Annual Spend
           </span>
           <div style={{ fontSize: '17px', fontWeight: 700, color: 'var(--text-primary)', marginTop: '2px' }}>
-            {formatCurrency(renewal.annualSpend)}
+            {renewal.annualSpend == null ? "Not available" : formatCurrency(renewal.annualSpend)}
           </div>
-          <div style={{ fontSize: '11px', color: renewal.spendYoYPct > 10 ? 'var(--color-danger)' : 'var(--text-muted)', fontWeight: 600 }}>
-            {renewal.spendYoYPct > 0 ? `+${renewal.spendYoYPct}%` : `${renewal.spendYoYPct}%`} YoY
+          <div style={{ fontSize: '11px', color: (renewal.spendYoYPct ?? 0) > 10 ? 'var(--color-danger)' : 'var(--text-muted)', fontWeight: 600 }}>
+            {renewal.spendYoYPct == null ? 'Year-over-year change unavailable' : `${renewal.spendYoYPct > 0 ? '+' : ''}${renewal.spendYoYPct}% YoY`}
           </div>
         </div>
 
@@ -167,10 +167,10 @@ export function RenewalTimelineCard({
             Notice Deadline
           </span>
           <div style={{ fontSize: '14.5px', fontWeight: 700, color: renewal.isNoticeWindowActive ? 'var(--color-danger)' : 'var(--text-primary)', marginTop: '3px' }}>
-            {renewal.noticeDeadlineDate}
+            {renewal.noticeDeadlineDate ?? 'Not available'}
           </div>
           <div style={{ fontSize: '11px', color: renewal.isNoticeWindowActive ? 'var(--color-danger)' : 'var(--text-muted)', fontWeight: 600 }}>
-            {renewal.daysUntilNoticeDeadline <= 0 ? 'Window Open / Urgent' : `${renewal.daysUntilNoticeDeadline}d remaining`}
+            {renewal.daysUntilNoticeDeadline == null ? 'Verify notice terms' : renewal.daysUntilNoticeDeadline < 0 ? 'Deadline passed ? review options' : renewal.daysUntilNoticeDeadline === 0 ? 'Deadline today' : `${renewal.daysUntilNoticeDeadline}d remaining`}
           </div>
         </div>
       </div>
