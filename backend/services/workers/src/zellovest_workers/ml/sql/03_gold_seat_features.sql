@@ -54,7 +54,7 @@ employees AS (
         ORDER BY source_file DESC
       ) AS row_number
     FROM (
-      SELECT TO_JSON_STRING(employee_row) AS raw_json, _FILE_NAME AS source_file
+      SELECT TO_JSON_STRING(employee_row) AS raw_json, sync AS source_file
       FROM `{{PROJECT_ID}}.{{BRONZE_DATASET}}.hris_employees` AS employee_row
     )
   )
@@ -81,21 +81,13 @@ contracts AS (
   )
   WHERE SAFE_CAST(JSON_VALUE(raw_json, '$.renewal_date') AS DATE) IS NOT NULL
 ),
-seat_snapshots AS (
+contract_horizons AS (
   SELECT
-    assignments.tenant_id,
-    assignments.employee_id,
-    assignments.vendor_id,
-    assignments.app_id,
-    assignments.app_name,
+    contracts.tenant_id,
+    contracts.vendor_id,
+    contracts.app_id,
+    contracts.app_name,
     contracts.app_category,
-    employees.department_id,
-    COALESCE(employees.department, assignments.assignment_department, 'Unassigned')
-      AS department,
-    employees.hire_date,
-    employees.termination_date,
-    employees.employment_status,
-    assignments.assigned_at,
     contracts.renewal_date,
     contracts.annual_seat_cost,
     contracts.trueup_penalty_rate,
@@ -106,33 +98,53 @@ seat_snapshots AS (
       THEN CURRENT_DATE()
       ELSE DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY)
     END AS feature_as_of_date
-  FROM assignments
-  JOIN contracts
-    ON contracts.tenant_id = assignments.tenant_id
+  FROM contracts
+  CROSS JOIN UNNEST([120, 90, 60, 30]) AS horizon_days
+),
+seat_snapshots AS (
+  SELECT
+    contract_horizons.tenant_id,
+    assignments.employee_id,
+    contract_horizons.vendor_id,
+    contract_horizons.app_id,
+    contract_horizons.app_name,
+    contract_horizons.app_category,
+    employees.department_id,
+    COALESCE(
+      NULLIF(employees.department, 'Unassigned'),
+      assignments.assignment_department,
+      'Unassigned'
+    ) AS department,
+    employees.hire_date,
+    employees.termination_date,
+    employees.employment_status,
+    assignments.assigned_at,
+    contract_horizons.renewal_date,
+    contract_horizons.annual_seat_cost,
+    contract_horizons.trueup_penalty_rate,
+    contract_horizons.renewal_horizon_days,
+    contract_horizons.feature_as_of_date,
+    assignments.employee_id IS NOT NULL AS has_assignment_record,
+    CASE
+      WHEN assignments.employee_id IS NULL THEN NULL
+      ELSE employees.employee_id IS NOT NULL
+    END AS has_hris_record
+  FROM contract_horizons
+  LEFT JOIN assignments
+    ON assignments.tenant_id = contract_horizons.tenant_id
    AND (
-     (contracts.app_id IS NOT NULL AND contracts.app_id = assignments.app_id)
-     OR (contracts.app_name IS NOT NULL AND contracts.app_name = assignments.app_name)
-     OR (contracts.vendor_id IS NOT NULL AND contracts.vendor_id = assignments.vendor_id)
+     (contract_horizons.app_id IS NOT NULL AND contract_horizons.app_id = assignments.app_id)
+     OR (contract_horizons.app_name IS NOT NULL AND contract_horizons.app_name = assignments.app_name)
+     OR (contract_horizons.vendor_id IS NOT NULL AND contract_horizons.vendor_id = assignments.vendor_id)
+   )
+   AND assignments.assigned_at <= contract_horizons.feature_as_of_date
+   AND (
+     assignments.unassigned_at IS NULL
+     OR assignments.unassigned_at > contract_horizons.feature_as_of_date
    )
   LEFT JOIN employees
-    ON employees.tenant_id = assignments.tenant_id
+    ON employees.tenant_id = contract_horizons.tenant_id
    AND employees.employee_id = assignments.employee_id
-  CROSS JOIN UNNEST([120, 90, 60, 30]) AS horizon_days
-  WHERE assignments.assigned_at <= CASE
-      WHEN contracts.renewal_date > CURRENT_DATE()
-        AND DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY) <= CURRENT_DATE()
-      THEN CURRENT_DATE()
-      ELSE DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY)
-    END
-    AND (
-      assignments.unassigned_at IS NULL
-      OR assignments.unassigned_at > CASE
-        WHEN contracts.renewal_date > CURRENT_DATE()
-          AND DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY) <= CURRENT_DATE()
-        THEN CURRENT_DATE()
-        ELSE DATE_SUB(contracts.renewal_date, INTERVAL horizon_days DAY)
-      END
-    )
 ),
 activity_features AS (
   SELECT
@@ -241,11 +253,20 @@ SELECT
   ) AS login_momentum,
   GREATEST(COALESCE(DATE_DIFF(features.feature_as_of_date, features.hire_date, DAY), 0), 0)
     AS tenure_days,
-  GREATEST(DATE_DIFF(features.feature_as_of_date, features.assigned_at, DAY), 0)
+  GREATEST(
+    DATE_DIFF(
+      features.feature_as_of_date,
+      COALESCE(features.assigned_at, features.feature_as_of_date),
+      DAY
+    ),
+    0
+  )
     AS days_since_assigned,
   COALESCE(churn.department_churn_rate, 0.0) AS department_churn_rate,
   COALESCE(churn.department_growth_rate, 0.0) AS department_growth_rate,
   COALESCE(features.app_median_logins_30d, 0.0) AS app_median_logins_30d,
+  features.has_assignment_record,
+  features.has_hris_record,
   SAFE_DIVIDE(
     CAST(features.logins_30d AS FLOAT64) + 0.001,
     COALESCE(features.app_median_logins_30d, 0.0) + 1.0
@@ -283,6 +304,7 @@ SELECT
     'marketing', 'analytics'
   ) AS INT64) AS app_cat_other,
   CASE
+    WHEN features.employee_id IS NULL THEN NULL
     WHEN features.renewal_date > CURRENT_DATE() THEN NULL
     WHEN features.hire_date <= features.renewal_date
       AND (features.termination_date IS NULL OR features.termination_date >= features.renewal_date)

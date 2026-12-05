@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Mapping, Sequence
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -22,6 +23,7 @@ from zellovest_workers.ml.feature_pipeline import (
     SQL_FILES,
     FeaturePipelineConfig,
     render_sql,
+    validate_raw_feeds,
 )
 from zellovest_workers.ml.optimizer import optimize_commitment, poisson_binomial_pmf
 from zellovest_workers.ml.train_vertex import (
@@ -61,6 +63,117 @@ def test_feature_sql_templates_render_without_unresolved_placeholders() -> None:
             assert "autodetect =" not in rendered.lower()
             for uri in re.findall(r"gs://[^']+", rendered):
                 assert uri.count("*") <= 1
+
+
+def test_raw_feed_validation_allows_missing_optional_feeds_and_builds_empty_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Assignments and HRIS may be absent while required customer feeds remain present."""
+    from google.cloud import storage
+
+    config = FeaturePipelineConfig(
+        project_id="test-project", tenant_id="tenant-one", gcs_raw_bucket="raw-bucket",
+        bronze_dataset="bronze", silver_dataset="silver", gold_dataset="gold",
+        bq_location="US", default_trueup_penalty_rate=0.25,
+    )
+
+    class _Blob:
+        """Represent one object returned by the fake bucket listing."""
+
+        def __init__(self, name: str) -> None:
+            """Keep the path checked by raw-feed validation."""
+            self.name = name
+
+    class _StorageClient:
+        """Return only the required source objects from the fake bucket."""
+
+        def __init__(self, project: str) -> None:
+            """Check that validation uses this test's GCP project."""
+            assert project == "test-project"
+
+        def list_blobs(self, bucket: str, *, prefix: str) -> list[_Blob]:
+            """Return a valid object for required feeds and none for optional feeds."""
+            assert bucket == "raw-bucket"
+            if prefix.endswith("okta_logs/sync=") or prefix.endswith("license_contracts/sync="):
+                return [_Blob(prefix + "batch-1/events.jsonl.gz")]
+            return []
+
+    monkeypatch.setattr(storage, "Client", _StorageClient)
+    missing = validate_raw_feeds(config)
+    assert missing == ("license_assignments", "hris_employees")
+    rendered = render_sql(
+        (SQL_DIRECTORY / "01_bronze_okta_logs.sql").read_text(encoding="utf-8"),
+        config.template_values(missing),
+    )
+    assert "CREATE TABLE `test-project.bronze.license_assignments` (sync STRING)" in rendered
+    assert "CREATE TABLE `test-project.bronze.hris_employees` (sync STRING)" in rendered
+    assert "CREATE OR REPLACE EXTERNAL TABLE" in rendered
+
+
+def test_raw_feed_validation_still_requires_okta_and_contract_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An absent essential source feed remains an explicit pipeline failure."""
+    from google.cloud import storage
+
+    config = FeaturePipelineConfig(
+        project_id="test-project", tenant_id="tenant-one", gcs_raw_bucket="raw-bucket",
+        bronze_dataset="bronze", silver_dataset="silver", gold_dataset="gold",
+        bq_location="US", default_trueup_penalty_rate=0.25,
+    )
+    monkeypatch.setattr(
+        storage,
+        "Client",
+        lambda **_: SimpleNamespace(list_blobs=lambda *_a, **_k: []),
+    )
+    with pytest.raises(
+        ValueError,
+        match="Missing required raw feeds: okta_logs, license_contracts",
+    ):
+        validate_raw_feeds(config)
+
+
+def test_raw_feed_validation_accepts_all_four_feeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The complete customer data path remains eligible for normal model inference."""
+    from google.cloud import storage
+
+    config = FeaturePipelineConfig(
+        project_id="test-project", tenant_id="tenant-one", gcs_raw_bucket="raw-bucket",
+        bronze_dataset="bronze", silver_dataset="silver", gold_dataset="gold",
+        bq_location="US", default_trueup_penalty_rate=0.25,
+    )
+
+    class _Blob:
+        """Represent a single valid feed object in the fake bucket."""
+
+        def __init__(self, name: str) -> None:
+            """Store the object path for the feed validator."""
+            self.name = name
+
+    class _StorageClient:
+        """Return a valid object for each of the four raw feed prefixes."""
+
+        def __init__(self, **_: Any) -> None:
+            """Accept the configured project argument from the storage client."""
+            pass
+
+        def list_blobs(self, bucket: str, *, prefix: str) -> list[_Blob]:
+            """Return one object under the requested prefix."""
+            assert bucket == "raw-bucket"
+            return [_Blob(prefix + "batch-1/events.jsonl.gz")]
+
+    monkeypatch.setattr(storage, "Client", _StorageClient)
+    assert validate_raw_feeds(config) == ()
+
+
+def test_gold_sql_emits_contract_rows_without_assignment_or_hris_rows() -> None:
+    """Contract cohorts survive left joins and missing employee fields default safely."""
+    gold_sql = (SQL_DIRECTORY / "03_gold_seat_features.sql").read_text(encoding="utf-8")
+    assert "FROM contract_horizons\n  LEFT JOIN assignments" in gold_sql
+    assert "LEFT JOIN employees" in gold_sql
+    assert "'Unassigned'" in gold_sql
+    assert "features.employee_id IS NULL THEN NULL" in gold_sql
+    assert "COALESCE(features.assigned_at, features.feature_as_of_date)" in gold_sql
 
 
 def test_vertex_experiment_run_id_uses_valid_resource_characters() -> None:
@@ -143,6 +256,8 @@ def _synthetic_feature_mock() -> tuple[list[ActiveSeat], list[dict[str, Any]]]:
                 "department_other": 0,
                 "annual_seat_cost": 1200.0,
                 "trueup_penalty_rate": 0.25,
+                "has_assignment_record": True,
+                "has_hris_record": True,
             }
         )
         seats.append(
@@ -213,6 +328,8 @@ def test_worker_uses_parquet_feature_mock_and_inserts_forecasts(
 ) -> None:
     """Run the Celery task body with mocked BigQuery and a real SQL seat table."""
     active_seats, feature_rows = _synthetic_feature_mock()
+    for row in feature_rows:
+        row["logins_30d"] = max(int(row["logins_30d"]), 1)
     tenant_id = str(feature_rows[0]["tenant_id"])
     engine = create_engine("sqlite+pysqlite:///:memory:")
     SeatForecast.__table__.create(engine)
@@ -221,7 +338,10 @@ def test_worker_uses_parquet_feature_mock_and_inserts_forecasts(
     monkeypatch.setattr(
         seat_forecasting,
         "get_settings",
-        lambda: SimpleNamespace(seat_default_trueup_penalty_rate=0.25),
+        lambda: SimpleNamespace(
+            seat_default_trueup_penalty_rate=0.25,
+            seat_min_okta_login_coverage=0.30,
+        ),
     )
     monkeypatch.setattr(seat_forecasting, "get_session_factory", lambda: factory)
     monkeypatch.setattr(
@@ -233,6 +353,15 @@ def test_worker_uses_parquet_feature_mock_and_inserts_forecasts(
         seat_forecasting,
         "load_active_seats",
         lambda *_args, **_kwargs: active_seats,
+    )
+    monkeypatch.setattr(
+        seat_forecasting,
+        "load_renewal_candidates",
+        lambda *_args, **_kwargs: {
+            str(feature_rows[0]["vendor_id"]): seat_forecasting.RenewalCandidate(
+                str(feature_rows[0]["vendor_id"]), date.today() + timedelta(days=60)
+            )
+        },
     )
     monkeypatch.setattr(
         seat_forecasting,
@@ -250,6 +379,140 @@ def test_worker_uses_parquet_feature_mock_and_inserts_forecasts(
     assert all(row.tenant_id == tenant_id for row in stored)
     assert all(row.model_version == "v_test_telemetry" for row in stored)
     assert all(row.retention_curve["horizon_days"] == 90 for row in stored)
+    assert all(row.method == "lightgbm" for row in stored)
+    assert all(row.data_quality == "complete" for row in stored)
+
+
+def test_hris_missing_does_not_block_sufficient_usage_model_path() -> None:
+    """HRIS absence is visible but does not block scoring when model inputs exist."""
+    vendor_id = str(uuid.uuid4())
+    seat = ActiveSeat("employee-a", vendor_id, None, "Unassigned", 1)
+    row = {
+        "vendor_id": vendor_id,
+        "employee_id": "employee-a",
+        "logins_30d": 4,
+        "has_assignment_record": True,
+        "has_hris_record": False,
+    }
+    assessment = seat_forecasting.assess_vendor_data_quality(
+        active_seats=[seat], feature_rows=[row], vendor_id=vendor_id,
+        min_login_coverage=0.30,
+    )
+    assert assessment.use_model
+    assert assessment.data_quality == "partial:hris_employees"
+    assert assessment.missing_feeds == ("hris_employees",)
+
+
+def test_okta_coverage_below_configured_threshold_disables_model() -> None:
+    """One active login among four seats falls below the configurable 30% gate."""
+    vendor_id = str(uuid.uuid4())
+    seats = [
+        ActiveSeat(f"employee-{index}", vendor_id, None, "Sales", 1)
+        for index in range(4)
+    ]
+    features = [
+        {
+            "vendor_id": vendor_id,
+            "employee_id": f"employee-{index}",
+            "logins_30d": int(index == 0),
+            "has_assignment_record": True,
+            "has_hris_record": True,
+        }
+        for index in range(4)
+    ]
+    assessment = seat_forecasting.assess_vendor_data_quality(
+        active_seats=seats,
+        feature_rows=features,
+        vendor_id=vendor_id,
+        min_login_coverage=0.30,
+    )
+    assert not assessment.use_model
+    assert assessment.data_quality == "insufficient_usage"
+    assert assessment.login_coverage == pytest.approx(0.25)
+    assert assessment.missing_feeds == ("okta_logs",)
+
+
+def test_heuristic_forecast_persists_observed_seat_count_without_loading_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A contract renewal with missing Gold rows gets a low-confidence baseline."""
+    tenant_id = "tenant-cold-start"
+    vendor_id = str(uuid.uuid4())
+    active_seats = [
+        ActiveSeat("employee-a", vendor_id, None, "Sales", 2),
+        ActiveSeat("employee-b", vendor_id, None, "Sales", 1),
+    ]
+    renewal = date.today() + timedelta(days=60)
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    SeatForecast.__table__.create(engine)
+    factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+    monkeypatch.setattr(
+        seat_forecasting,
+        "get_settings",
+        lambda: SimpleNamespace(
+            seat_default_trueup_penalty_rate=0.25,
+            seat_min_okta_login_coverage=0.30,
+        ),
+    )
+    monkeypatch.setattr(seat_forecasting, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(seat_forecasting, "fetch_bigquery_features", lambda *_a, **_k: [])
+    monkeypatch.setattr(seat_forecasting, "load_active_seats", lambda *_a, **_k: active_seats)
+    monkeypatch.setattr(
+        seat_forecasting,
+        "load_renewal_candidates",
+        lambda *_a, **_k: {
+            vendor_id: seat_forecasting.RenewalCandidate(vendor_id, renewal)
+        },
+    )
+    monkeypatch.setattr(
+        seat_forecasting,
+        "load_latest_model",
+        lambda *_a, **_k: pytest.fail("heuristic fallback must not load the ML model"),
+    )
+
+    result = seat_forecasting.run_seat_forecast.run(tenant_id, 90)
+    assert result["status"] == "completed"
+    assert result["heuristic_forecasts_written"] == 1
+    with factory() as session:
+        forecast = session.scalar(select(SeatForecast))
+    assert forecast is not None
+    assert forecast.current_seats == forecast.recommended_seats == 3
+    assert forecast.confidence is None
+    assert forecast.forecast_confidence_tier == "low"
+    assert forecast.method == "heuristic_contract_based"
+    assert forecast.data_quality == "missing_gold_features"
+    assert forecast.retention_curve["seat_count_source"] == "tenant_active_license_assignments"
+
+
+def test_no_assignment_heuristic_is_explicit_and_does_not_fabricate_seats() -> None:
+    """A contract-only row reports zero observed assignments with a missing-data flag."""
+    vendor_id = str(uuid.uuid4())
+    assessment = seat_forecasting.assess_vendor_data_quality(
+        active_seats=[],
+        feature_rows=[{
+            "vendor_id": vendor_id,
+            "employee_id": None,
+            "has_assignment_record": False,
+            "has_hris_record": False,
+        }],
+        vendor_id=vendor_id,
+        min_login_coverage=0.30,
+    )
+    records = seat_forecasting._build_heuristic_records(
+        tenant_id="tenant-one",
+        horizon_days=60,
+        candidate=seat_forecasting.RenewalCandidate(
+            vendor_id, date.today() + timedelta(days=60)
+        ),
+        active_seats=[],
+        assessment=assessment,
+    )
+    assert records[0].current_seats == records[0].recommended_seats == 0
+    assert records[0].data_quality == "missing_assignments"
+    assert records[0].retention_curve["seat_count_source"] == "no_active_assignments_observed"
+    assert records[0].retention_curve["missing_feeds"] == [
+        "hris_employees", "license_assignments"
+    ]
 
 
 def test_gcp_ml_credentials_load_from_env_file(monkeypatch: pytest.MonkeyPatch) -> None:

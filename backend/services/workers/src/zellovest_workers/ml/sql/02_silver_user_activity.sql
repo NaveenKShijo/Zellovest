@@ -32,10 +32,10 @@ employees AS (
           JSON_VALUE(raw_json, '$.email'),
           JSON_VALUE(raw_json, '$.profile.email')
         ))
-        ORDER BY _FILE_NAME DESC
+        ORDER BY sync DESC
       ) AS row_number
     FROM (
-      SELECT TO_JSON_STRING(employee_row) AS raw_json, _FILE_NAME
+      SELECT TO_JSON_STRING(employee_row) AS raw_json, sync
       FROM `{{PROJECT_ID}}.{{BRONZE_DATASET}}.hris_employees` AS employee_row
     )
   )

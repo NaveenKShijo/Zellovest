@@ -18,25 +18,9 @@ OPTIONS (
 -- License assignment, HRIS, and contract feeds use the same immutable JSONL
 -- landing convention. They are declared here so the Gold transformation is
 -- reproducible rather than depending on manually-created BigQuery tables.
-CREATE OR REPLACE EXTERNAL TABLE
-  `{{PROJECT_ID}}.{{BRONZE_DATASET}}.license_assignments`
-WITH PARTITION COLUMNS (sync STRING)
-OPTIONS (
-  format = 'NEWLINE_DELIMITED_JSON',
-  uris = ['gs://{{GCS_RAW_BUCKET}}/{{RAW_PREFIX}}/license_assignments/*.jsonl.gz'],
-  hive_partition_uri_prefix = 'gs://{{GCS_RAW_BUCKET}}/{{RAW_PREFIX}}/license_assignments',
-  ignore_unknown_values = TRUE
-);
+{{LICENSE_ASSIGNMENTS_TABLE_DDL}}
 
-CREATE OR REPLACE EXTERNAL TABLE
-  `{{PROJECT_ID}}.{{BRONZE_DATASET}}.hris_employees`
-WITH PARTITION COLUMNS (sync STRING)
-OPTIONS (
-  format = 'NEWLINE_DELIMITED_JSON',
-  uris = ['gs://{{GCS_RAW_BUCKET}}/{{RAW_PREFIX}}/hris_employees/*.jsonl.gz'],
-  hive_partition_uri_prefix = 'gs://{{GCS_RAW_BUCKET}}/{{RAW_PREFIX}}/hris_employees',
-  ignore_unknown_values = TRUE
-);
+{{HRIS_EMPLOYEES_TABLE_DDL}}
 
 CREATE OR REPLACE EXTERNAL TABLE
   `{{PROJECT_ID}}.{{BRONZE_DATASET}}.license_contracts`

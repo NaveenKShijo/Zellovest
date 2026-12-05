@@ -59,7 +59,7 @@ def test_manual_refresh_runs_features_before_forecasts(monkeypatch):
 
 
 def test_refresh_failure_does_not_run_inference(monkeypatch):
-    """A missing feed fails the task instead of scoring stale features."""
+    """A required feed failure stops refresh before inference can use stale features."""
     lock = Mock()
     lock.acquire.return_value = True
     infer = Mock()
@@ -82,22 +82,30 @@ def test_second_forecast_same_day_updates_saved_values():
     SeatForecast.__table__.create(engine)
     vendor = uuid4()
 
-    def record(recommended):
+    def record(recommended, *, method="lightgbm", data_quality="complete"):
         """Build one forecast for the same tenant and renewal cohort."""
         return seat_forecasting.ForecastRecord(
             tenant_id="tenant-one", vendor_id=vendor, department_id=None,
             department="Sales", forecast_date=date(2026, 11, 30),
             current_seats=10, recommended_seats=recommended, retention_curve={},
             confidence=0.9, shelfware_amount=0, trueup_risk_amount=0,
-            savings_estimate=0, model_version="v1",
+            savings_estimate=0, model_version="v1", method=method,
+            data_quality=data_quality,
+            forecast_confidence_tier="low" if method != "lightgbm" else "high",
         )
 
     with Session(engine, expire_on_commit=False) as session:
         first = seat_forecasting.persist_forecasts(session, [record(8)])
-        second = seat_forecasting.persist_forecasts(session, [record(6)])
+        second = seat_forecasting.persist_forecasts(
+            session,
+            [record(6, method="heuristic_contract_based", data_quality="insufficient_usage")],
+        )
         rows = session.scalars(select(SeatForecast)).all()
         assert first == second
         assert len(rows) == 1 and rows[0].recommended_seats == 6
+        assert rows[0].method == "heuristic_contract_based"
+        assert rows[0].data_quality == "insufficient_usage"
+        assert rows[0].forecast_confidence_tier == "low"
 
 
 @pytest.mark.asyncio

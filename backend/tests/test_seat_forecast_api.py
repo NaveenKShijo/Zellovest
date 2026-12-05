@@ -23,9 +23,10 @@ async def test_returns_persisted_cohort_and_scopes_query():
     forecast = SimpleNamespace(
         id=uuid4(), vendor_id=uuid4(), department="Design", forecast_date=date(2026, 11, 21),
         created_at=datetime(2026, 11, 21, tzinfo=UTC), current_seats=100,
-        recommended_seats=80, retention_curve={"horizon_days": 90}, confidence=0.8,
-        shelfware_amount=10, trueup_risk_amount=20, savings_estimate=30,
-        model_version="v1",
+        recommended_seats=80, retention_curve={"horizon_days": 90}, confidence=None,
+        shelfware_amount=None, trueup_risk_amount=None, savings_estimate=None,
+        model_version="v1", data_quality="insufficient_usage",
+        method="heuristic_contract_based", forecast_confidence_tier="low",
     )
     session = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(
         all=lambda: [(forecast, "Vendor")]
@@ -33,6 +34,11 @@ async def test_returns_persisted_cohort_and_scopes_query():
     data = await list_seat_forecasts(SimpleNamespace(tenant_id="tenant-one"), session)
     assert data[0]["retention_curve"]["horizon_days"] == 90
     assert data[0]["recommended_seats"] == 80
+    assert data[0]["data_quality"] == "insufficient_usage"
+    assert data[0]["method"] == "heuristic_contract_based"
+    assert data[0]["forecast_confidence_tier"] == "low"
+    assert data[0]["confidence"] is None
+    assert data[0]["savings_estimate"] is None
     assert ["tenant-one"] in session.execute.call_args.args[0].compile().params.values()
     assert "renewal_date" not in data[0]
 
@@ -100,6 +106,9 @@ async def test_frontend_receives_default_organization_forecasts(
     assert float(salesforce["confidence"]) == 0.9612
     assert float(salesforce["savings_estimate"]) == 156490.97
     assert salesforce["retention_curve"]["horizon_days"] == 120
+    assert salesforce["method"] == "lightgbm"
+    assert salesforce["data_quality"] == "unknown"
+    assert salesforce["forecast_confidence_tier"] == "medium"
 
 
 @pytest.mark.asyncio

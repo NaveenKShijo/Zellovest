@@ -9,18 +9,19 @@ import re
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
 import redis
 from celery import Task
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from zellovest_shared.config import Settings, get_settings
 from zellovest_shared.db.core import Department, Employee
 from zellovest_shared.db.intelligence import LicenseAssignment, SeatForecast
+from zellovest_shared.db.transact import Contract, ContractStatus
 from zellovest_shared.db.session import get_session_factory
 from zellovest_shared.logging_conf import get_logger
 from zellovest_shared.workers.gcs_writer import make_storage_client
@@ -61,6 +62,24 @@ class ActiveSeat:
 
 
 @dataclass(frozen=True, slots=True)
+class RenewalCandidate:
+    """Tenant-owned vendor renewal eligible for a horizon forecast."""
+
+    vendor_id: str
+    renewal_date: date
+
+
+@dataclass(frozen=True, slots=True)
+class VendorDataAssessment:
+    """Data completeness decision for one vendor's model inference."""
+
+    use_model: bool
+    data_quality: str
+    login_coverage: float | None
+    missing_feeds: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class ForecastRecord:
     """Database-ready output for one vendor, department, and horizon cohort."""
 
@@ -72,14 +91,17 @@ class ForecastRecord:
     current_seats: int
     recommended_seats: int
     retention_curve: dict[str, Any]
-    confidence: float
-    shelfware_amount: float
-    trueup_risk_amount: float
-    savings_estimate: float
+    confidence: float | None
+    shelfware_amount: float | None
+    trueup_risk_amount: float | None
+    savings_estimate: float | None
     model_version: str
     horizon_days: int = 90
     renewal_date: date | None = None
     headcount_growth_seats: int = 0
+    data_quality: str = "complete"
+    method: str = "lightgbm"
+    forecast_confidence_tier: str | None = None
 
     def to_orm(self) -> SeatForecast:
         """Create the canonical immutable ORM record."""
@@ -100,6 +122,11 @@ class ForecastRecord:
             trueup_risk_amount=self.trueup_risk_amount,
             savings_estimate=self.savings_estimate,
             model_version=self.model_version,
+            data_quality=self.data_quality,
+            method=self.method,
+            forecast_confidence_tier=(
+                self.forecast_confidence_tier or _confidence_tier(self.confidence)
+            ),
         )
 
 
@@ -277,7 +304,7 @@ def fetch_bigquery_features(
     vendor_id: str | None = None,
     settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
-    """Fetch the latest point-in-time feature row per active employee/vendor."""
+    """Fetch Gold point-in-time rows, including contract-only vendor placeholders."""
     from google.cloud import bigquery
 
     resolved = settings or get_settings()
@@ -329,7 +356,7 @@ def load_active_seats(
     *,
     vendor_id: str | None = None,
 ) -> list[ActiveSeat]:
-    """Load tenant-scoped active assignments and canonical HR departments."""
+    """Load tenant-scoped active assignments and any available HR departments."""
     statement = (
         select(
             LicenseAssignment.employee_id,
@@ -343,6 +370,7 @@ def load_active_seats(
             Employee,
             (Employee.id == LicenseAssignment.employee_id)
             & (Employee.tenant_id == LicenseAssignment.tenant_id),
+            isouter=True,
         )
         .outerjoin(
             Department,
@@ -388,6 +416,215 @@ def _parse_renewal_date(value: Any) -> date | None:
     return None
 
 
+def load_renewal_candidates(
+    session: Session,
+    tenant_id: str,
+    horizon_days: int,
+    *,
+    vendor_id: str | None = None,
+    forecast_on: date | None = None,
+) -> dict[str, RenewalCandidate]:
+    """Load tenant-scoped active contract renewals within the forecast horizon."""
+    today = forecast_on or datetime.now(UTC).date()
+    renewal_date = func.coalesce(Contract.renewal_date, Contract.end_date)
+    statement = select(Contract.vendor_id, renewal_date.label("renewal_date")).where(
+        Contract.tenant_id == tenant_id,
+        Contract.status == ContractStatus.ACTIVE,
+        renewal_date.is_not(None),
+        renewal_date >= today,
+        renewal_date <= today + timedelta(days=horizon_days),
+    )
+    if vendor_id:
+        try:
+            statement = statement.where(Contract.vendor_id == uuid.UUID(vendor_id))
+        except ValueError as exc:
+            raise ValueError("vendor_id must be a UUID") from exc
+
+    candidates: dict[str, RenewalCandidate] = {}
+    for row in session.execute(statement.order_by(renewal_date)):
+        vendor_key = str(row.vendor_id)
+        candidate = RenewalCandidate(vendor_key, row.renewal_date)
+        candidates.setdefault(vendor_key, candidate)
+    logger.info(
+        "seat_renewal_candidates_loaded",
+        tenant_id=tenant_id,
+        horizon_days=horizon_days,
+        vendor_count=len(candidates),
+    )
+    return candidates
+
+
+def _confidence_tier(confidence: float | None) -> str:
+    """Map numeric model confidence to the dashboard's stable tier labels."""
+    value = float(confidence or 0.0)
+    if value >= 0.8:
+        return "high"
+    if value >= 0.5:
+        return "medium"
+    return "low"
+
+
+def assess_vendor_data_quality(
+    *,
+    active_seats: Sequence[ActiveSeat],
+    feature_rows: Sequence[Mapping[str, Any]],
+    vendor_id: str,
+    min_login_coverage: float,
+) -> VendorDataAssessment:
+    """Gate model inference on seat-feature coverage and observed Okta logins."""
+    vendor_seats = [seat for seat in active_seats if seat.vendor_id == vendor_id]
+    vendor_features = [
+        row for row in feature_rows if str(row.get("vendor_id")) == vendor_id
+    ]
+    missing_optional_feeds = {
+        feed
+        for feed, flag in (
+            ("license_assignments", "has_assignment_record"),
+            ("hris_employees", "has_hris_record"),
+        )
+        if any(row.get(flag) is False for row in vendor_features)
+    }
+    if not vendor_seats:
+        return VendorDataAssessment(
+            False,
+            "missing_assignments",
+            None,
+            tuple(sorted(missing_optional_feeds | {"license_assignments"})),
+        )
+
+    usable_features = {
+        (str(row.get("employee_id")), str(row.get("vendor_id"))): row
+        for row in vendor_features
+        if row.get("employee_id") is not None
+    }
+    if "license_assignments" in missing_optional_feeds:
+        return VendorDataAssessment(
+            False,
+            "missing_assignments",
+            None,
+            tuple(sorted(missing_optional_feeds)),
+        )
+    if not vendor_features:
+        return VendorDataAssessment(
+            False, "missing_gold_features", None, ("gold_seat_features",)
+        )
+
+    covered_seats = 0
+    active_count = 0
+    login_count = 0
+    for seat in vendor_seats:
+        active_count += seat.seats
+        row = usable_features.get((seat.employee_id, vendor_id))
+        if row is None:
+            continue
+        covered_seats += seat.seats
+        if int(row.get("logins_30d") or 0) > 0:
+            login_count += seat.seats
+    if covered_seats < active_count:
+        return VendorDataAssessment(
+            False, "missing_gold_features", None,
+            ("gold_seat_features",),
+        )
+
+    login_coverage = login_count / active_count if active_count else 0.0
+    if login_coverage < min_login_coverage:
+        return VendorDataAssessment(
+            False,
+            "insufficient_usage",
+            login_coverage,
+            tuple(sorted(missing_optional_feeds | {"okta_logs"})),
+        )
+
+    missing_hris = "hris_employees" in missing_optional_feeds
+    quality = "partial:hris_employees" if missing_hris else "complete"
+    missing_feeds = ("hris_employees",) if missing_hris else ()
+    return VendorDataAssessment(True, quality, login_coverage, missing_feeds)
+
+
+def _candidates_from_features(
+    feature_rows: Sequence[Mapping[str, Any]],
+) -> dict[str, RenewalCandidate]:
+    """Derive renewal candidates from existing Gold rows for legacy deployments."""
+    candidates: dict[str, RenewalCandidate] = {}
+    for row in feature_rows:
+        vendor_key = str(row.get("vendor_id") or "")
+        renewal = _parse_renewal_date(row.get("renewal_date"))
+        if not vendor_key or renewal is None:
+            continue
+        current = candidates.get(vendor_key)
+        if current is None or renewal < current.renewal_date:
+            candidates[vendor_key] = RenewalCandidate(vendor_key, renewal)
+    return candidates
+
+
+def _build_heuristic_records(
+    *,
+    tenant_id: str,
+    horizon_days: int,
+    candidate: RenewalCandidate,
+    active_seats: Sequence[ActiveSeat],
+    assessment: VendorDataAssessment,
+    forecast_on: date | None = None,
+) -> list[ForecastRecord]:
+    """Use observed assignments as a low-confidence contract renewal baseline."""
+    vendor_seats = [seat for seat in active_seats if seat.vendor_id == candidate.vendor_id]
+    groups: dict[tuple[uuid.UUID | None, str], int] = {}
+    for seat in vendor_seats:
+        key = (seat.department_id, seat.department or "Unassigned")
+        groups[key] = groups.get(key, 0) + seat.seats
+    if not groups:
+        groups[(None, "Unassigned")] = 0
+
+    today = forecast_on or datetime.now(UTC).date()
+    records: list[ForecastRecord] = []
+    for (department_id, department), current_seats in groups.items():
+        try:
+            vendor_uuid = uuid.UUID(candidate.vendor_id)
+        except ValueError as exc:
+            raise ValueError(
+                f"renewal candidate vendor_id is not a UUID: {candidate.vendor_id!r}"
+            ) from exc
+        records.append(
+            ForecastRecord(
+                tenant_id=tenant_id,
+                vendor_id=vendor_uuid,
+                department_id=department_id,
+                department=department,
+                forecast_date=today,
+                horizon_days=horizon_days,
+                renewal_date=candidate.renewal_date,
+                current_seats=current_seats,
+                recommended_seats=current_seats,
+                headcount_growth_seats=0,
+                retention_curve={
+                    "horizon_days": horizon_days,
+                    "fallback_reason": assessment.data_quality,
+                    "missing_feeds": list(assessment.missing_feeds),
+                    "okta_login_coverage": (
+                        round(assessment.login_coverage, 4)
+                        if assessment.login_coverage is not None
+                        else None
+                    ),
+                    "observed_active_seats": current_seats,
+                    "seat_count_source": (
+                        "tenant_active_license_assignments"
+                        if vendor_seats
+                        else "no_active_assignments_observed"
+                    ),
+                },
+                confidence=None,
+                shelfware_amount=None,
+                trueup_risk_amount=None,
+                savings_estimate=None,
+                model_version="heuristic",
+                data_quality=assessment.data_quality,
+                method="heuristic_contract_based",
+                forecast_confidence_tier="low",
+            )
+        )
+    return records
+
+
 def _score_and_build(
     *,
     tenant_id: str,
@@ -400,6 +637,7 @@ def _score_and_build(
     default_penalty_rate: float = 0.25,
     forecast_on: date | None = None,
     growth_attach_rate: float = 1.0,
+    data_quality_by_vendor: Mapping[str, str] | None = None,
 ) -> tuple[list[ForecastRecord], list[dict[str, Any]]]:
     """Score active seats, optimize cohorts, and construct prediction logs."""
     if horizon_days not in ALLOWED_HORIZONS:
@@ -480,7 +718,11 @@ def _score_and_build(
             float(annual_cost_value),
             float(penalty_value),
             departments=[department] * len(group_probabilities),
-            horizon_days=max(1, int(actual_horizon)) if actual_horizon is not None else horizon_days,
+            horizon_days=(
+                max(1, int(actual_horizon))
+                if actual_horizon is not None
+                else horizon_days
+            ),
             expected_growth_rate=dept_growth_rate,
             growth_attach_rate=growth_attach_rate,
         )
@@ -521,6 +763,11 @@ def _score_and_build(
                 trueup_risk_amount=optimization.trueup_risk_amount,
                 savings_estimate=optimization.savings_estimate,
                 model_version=predictor.model_version,
+                data_quality=(data_quality_by_vendor or {}).get(vendor_id, "complete"),
+                method="lightgbm",
+                forecast_confidence_tier=_confidence_tier(
+                    optimization.commitment_confidence
+                ),
             )
         )
 
@@ -583,6 +830,7 @@ def persist_forecasts(session: Session, records: Sequence[ForecastRecord]) -> li
                 "department_id", "renewal_date", "current_seats", "recommended_seats",
                 "headcount_growth_seats", "retention_curve", "confidence", "shelfware_amount",
                 "trueup_risk_amount", "savings_estimate", "model_version",
+                "data_quality", "method", "forecast_confidence_tier",
             ):
                 setattr(existing, name, getattr(fresh, name))
             existing.created_at = datetime.now(UTC)
@@ -651,7 +899,7 @@ def run_seat_forecast(
     annual_seat_cost: float | None = None,
     trueup_penalty_rate: float | None = None,
 ) -> dict[str, Any]:
-    """Score active seats for a tenant/horizon, sync forecasts, and log predictions."""
+    """Score eligible seats or write a contract baseline when vendor data is incomplete."""
     if not tenant_id.strip():
         raise ValueError("tenant_id is required")
     if horizon_days not in ALLOWED_HORIZONS:
@@ -669,35 +917,100 @@ def run_seat_forecast(
         vendor_id=vendor_id,
         settings=settings,
     )
-    if not feature_rows:
-        logger.info(
-            "seat_forecast_no_renewals",
-            tenant_id=tenant_id,
-            horizon_days=horizon_days,
-        )
-        return {
-            "tenant_id": tenant_id,
-            "horizon_days": horizon_days,
-            "status": "no_renewals",
-            "forecasts_written": 0,
-        }
-
     session = get_session_factory()()
+    predictor: RetentionPredictor | None = None
     try:
-        active_seats = load_active_seats(session, tenant_id, vendor_id=vendor_id)
-        predictor = load_latest_model(settings)
-        records, prediction_logs = _score_and_build(
-            tenant_id=tenant_id,
-            horizon_days=horizon_days,
-            active_seats=active_seats,
-            feature_rows=feature_rows,
-            predictor=predictor,
-            annual_seat_cost_override=annual_seat_cost,
-            penalty_rate_override=(
-                trueup_penalty_rate if trueup_penalty_rate is not None else None
-            ),
-            default_penalty_rate=settings.seat_default_trueup_penalty_rate,
+        candidates = load_renewal_candidates(
+            session,
+            tenant_id,
+            horizon_days,
+            vendor_id=vendor_id,
         )
+        if not candidates:
+            candidates = _candidates_from_features(feature_rows)
+        if not candidates:
+            logger.info(
+                "seat_forecast_no_renewals",
+                tenant_id=tenant_id,
+                horizon_days=horizon_days,
+            )
+            return {
+                "tenant_id": tenant_id,
+                "horizon_days": horizon_days,
+                "status": "no_renewals",
+                "forecasts_written": 0,
+            }
+
+        active_seats = load_active_seats(session, tenant_id, vendor_id=vendor_id)
+        minimum_coverage = float(
+            getattr(settings, "seat_min_okta_login_coverage", 0.30)
+        )
+        assessments = {
+            vendor_key: assess_vendor_data_quality(
+                active_seats=active_seats,
+                feature_rows=feature_rows,
+                vendor_id=vendor_key,
+                min_login_coverage=minimum_coverage,
+            )
+            for vendor_key in candidates
+        }
+        model_vendor_ids = {
+            vendor_key
+            for vendor_key, assessment in assessments.items()
+            if assessment.use_model
+        }
+        records: list[ForecastRecord] = []
+        prediction_logs: list[dict[str, Any]] = []
+        if model_vendor_ids:
+            predictor = load_latest_model(settings)
+            model_seats = [
+                seat for seat in active_seats if seat.vendor_id in model_vendor_ids
+            ]
+            model_features = [
+                row
+                for row in feature_rows
+                if str(row.get("vendor_id")) in model_vendor_ids
+            ]
+            model_records, prediction_logs = _score_and_build(
+                tenant_id=tenant_id,
+                horizon_days=horizon_days,
+                active_seats=model_seats,
+                feature_rows=model_features,
+                predictor=predictor,
+                annual_seat_cost_override=annual_seat_cost,
+                penalty_rate_override=(
+                    trueup_penalty_rate if trueup_penalty_rate is not None else None
+                ),
+                default_penalty_rate=settings.seat_default_trueup_penalty_rate,
+                data_quality_by_vendor={
+                    vendor_key: assessments[vendor_key].data_quality
+                    for vendor_key in model_vendor_ids
+                },
+            )
+            records.extend(model_records)
+
+        for vendor_key, candidate in candidates.items():
+            assessment = assessments[vendor_key]
+            if assessment.use_model:
+                continue
+            logger.warning(
+                "seat_forecast_using_contract_heuristic",
+                tenant_id=tenant_id,
+                vendor_id=vendor_key,
+                horizon_days=horizon_days,
+                data_quality=assessment.data_quality,
+                login_coverage=assessment.login_coverage,
+                missing_feeds=list(assessment.missing_feeds),
+            )
+            records.extend(
+                _build_heuristic_records(
+                    tenant_id=tenant_id,
+                    horizon_days=horizon_days,
+                    candidate=candidate,
+                    active_seats=active_seats,
+                    assessment=assessment,
+                )
+            )
         forecast_ids = persist_forecasts(session, records)
     except Exception:
         session.rollback()
@@ -727,9 +1040,13 @@ def run_seat_forecast(
         "horizon_days": horizon_days,
         "status": "completed",
         "forecasts_written": len(forecast_ids),
+        "ml_forecasts_written": sum(record.method == "lightgbm" for record in records),
+        "heuristic_forecasts_written": sum(
+            record.method == "heuristic_contract_based" for record in records
+        ),
         "predictions_logged": logged_predictions,
         "forecast_ids": [str(value) for value in forecast_ids],
-        "model_version": predictor.model_version,
+        "model_version": predictor.model_version if predictor else None,
     }
     logger.info("seat_forecast_completed", **result)
     return result

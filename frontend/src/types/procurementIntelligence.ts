@@ -132,11 +132,17 @@ export interface PersistedSeatForecast {
   trueup_risk_amount: number | string | null;
   savings_estimate: number | string | null;
   model_version: string | null;
+  data_quality: string;
+  method: string;
+  forecast_confidence_tier: string;
   retention_curve: {
     horizon_days?: number;
     expected_demand?: number;
     expected_shelfware_seats?: number;
     expected_trueup_seats?: number;
+    okta_login_coverage?: number | null;
+    missing_feeds?: string[];
+    fallback_reason?: string;
     departments?: Array<{ department: string; survival_probability: number; expected_retained_seats: number; confidence_intervals: Array<{ level: number; lower_seats: number; upper_seats: number }> }>;
   } | null;
 }

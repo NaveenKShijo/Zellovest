@@ -147,7 +147,7 @@ async def seat_forecast_refresh_status(
         if state in ("FAILURE", "REVOKED"):
             error = str(result.result)
             if "Missing required raw feeds" in error:
-                message = "Required usage, employee, assignment, or contract feeds are missing."
+                message = "Required Okta usage or contract feeds are missing."
             elif "TENANT_ID must match" in error:
                 message = "The forecasting tenant is not configured for this organization."
             else:
@@ -212,6 +212,11 @@ async def list_seat_forecasts(
                 "trueup_risk_amount": forecast.trueup_risk_amount,
                 "savings_estimate": forecast.savings_estimate,
                 "model_version": forecast.model_version,
+                "data_quality": getattr(forecast, "data_quality", "unknown"),
+                "method": getattr(forecast, "method", "lightgbm"),
+                "forecast_confidence_tier": getattr(
+                    forecast, "forecast_confidence_tier", "medium"
+                ),
             }
             for forecast, name in result.all()
         ]

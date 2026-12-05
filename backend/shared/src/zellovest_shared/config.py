@@ -95,6 +95,9 @@ class Settings(BaseSettings):
     seat_default_trueup_penalty_rate: float = Field(
         default=0.25, alias="SEAT_DEFAULT_TRUEUP_PENALTY_RATE"
     )
+    seat_min_okta_login_coverage: float = Field(
+        default=0.30, alias="SEAT_MIN_OKTA_LOGIN_COVERAGE"
+    )
     ml_auto_retrain_enabled: bool = Field(default=False, alias="ML_AUTO_RETRAIN_ENABLED")
     ml_psi_warning_threshold: float = Field(default=0.10, alias="ML_PSI_WARNING_THRESHOLD")
     ml_psi_critical_threshold: float = Field(default=0.25, alias="ML_PSI_CRITICAL_THRESHOLD")
@@ -202,6 +205,14 @@ class Settings(BaseSettings):
         """Ensure the default true-up surcharge is not negative."""
         if value < 0:
             raise ValueError("SEAT_DEFAULT_TRUEUP_PENALTY_RATE must be non-negative")
+        return value
+
+    @field_validator("seat_min_okta_login_coverage")
+    @classmethod
+    def _validate_seat_login_coverage(cls, value: float) -> float:
+        """Require the inference coverage threshold to be a valid proportion."""
+        if not 0.0 <= value <= 1.0:
+            raise ValueError("SEAT_MIN_OKTA_LOGIN_COVERAGE must be between 0 and 1")
         return value
 
     @field_validator("credentials_encryption_key")

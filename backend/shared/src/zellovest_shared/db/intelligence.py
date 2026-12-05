@@ -441,7 +441,7 @@ class MaverickAlert(Base):
 
 
 class SeatForecast(Base):
-    """ML seat-commitment forecast per vendor+department+horizon (optimizer output)."""
+    """Tenant-scoped ML or heuristic seat forecast per vendor and horizon."""
 
     __tablename__ = "seat_forecasts"
     __table_args__ = (
@@ -480,6 +480,15 @@ class SeatForecast(Base):
     trueup_risk_amount: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
     savings_estimate: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
     model_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    data_quality: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="unknown", server_default="unknown"
+    )
+    method: Mapped[str] = mapped_column(
+        String(48), nullable=False, default="lightgbm", server_default="lightgbm"
+    )
+    forecast_confidence_tier: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="medium", server_default="medium"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
