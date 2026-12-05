@@ -82,11 +82,6 @@ def make_celery(broker_url: str = "redis://localhost:6379/0") -> Celery:
                 "schedule": 3600.0,
                 "options": {"queue": QUEUE_ANALYTICS},
             },
-            "dispatch-seat-forecasts-biweekly": {
-                "task": "zellovest.workers.tasks.forecasting.dispatch_seat_forecasts",
-                "schedule": 1296000.0,  # every 15 days
-                "options": {"queue": QUEUE_ANALYTICS},
-            },
             "run-ml-drift-monitoring-weekly": {
                 "task": "zellovest.workers.tasks.mlops.run_drift_monitoring",
                 "schedule": 604800.0,  # weekly MLOps drift & evaluation check
