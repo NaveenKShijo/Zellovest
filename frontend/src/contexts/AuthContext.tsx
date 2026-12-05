@@ -4,6 +4,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, Rea
 import { UserSession, AuthContextType, AuthResponse } from '@/types';
 import {
   acceptInviteRequest,
+  completeInitialSetupRequest,
   AuthRequestError,
   demoLoginRequest,
   loginRequest,
@@ -11,11 +12,11 @@ import {
 } from '@/lib/auth';
 
 /**
- * AuthContext: custom email/password session (invite-only onboarding).
+ * AuthContext: custom email/password session with one-time initial setup and invites.
  *
  * Concepts for the reader:
  * - The backend owns passwords (PBKDF2 hash in `users.password_hash`).
- * - On login (or invite claim) it returns a short-lived HS256 JWT
+ * - On login, initial setup, or invite claim it returns a short-lived HS256 JWT
  *   (access_token, default 60 min) plus a long-lived refresh JWT
  *   (JWT_REFRESH_EXPIRE_DAYS, default 7 days). The JWT is just a signed
  *   JSON blob: header.payload.signature — the server verifies the
@@ -305,6 +306,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [persistSession]);
 
+  /** Create the first account from a verified, one-time setup link. */
+  const completeInitialSetup = useCallback(async (token: string, name: string, password: string): Promise<boolean> => {
+    setIsLoggingIn(true);
+    setError(null);
+    try {
+      const data = await completeInitialSetupRequest(token, name, password);
+      persistSession(toSession(data));
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not complete setup. Please try again.');
+      return false;
+    } finally {
+      setIsLoggingIn(false);
+    }
+  }, [persistSession]);
+
   /** Clear the local session (stateless JWT — nothing server-side to revoke). */
   const logout = useCallback(async () => {
     if (refreshTimer.current) clearTimeout(refreshTimer.current);
@@ -322,6 +339,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         login,
         loginDemo,
         acceptInvite,
+        completeInitialSetup,
         logout,
         clearError,
         getValidAccessToken,

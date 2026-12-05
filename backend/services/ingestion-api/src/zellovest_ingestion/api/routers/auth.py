@@ -3,18 +3,18 @@
 The frontend proxy (``next.config.ts`` rewrites ``/api/v1/*``) points at
 this service, so login/me/invites must be reachable here — the user rows
 live in the shared ``users``/``invitations`` tables, identical to
-procurement-core. Public signup is removed: accounts are created by the
-seed script (first/demo user) or by claiming an invite.
+procurement-core. Public signup is removed: the configured first account
+uses an emailed one-time setup link, and later accounts claim invitations.
 """
 
+from datetime import UTC, datetime, timedelta
 import os
 from urllib.parse import quote
-from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.security import HTTPBearer
 from starlette.concurrency import run_in_threadpool
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from zellovest_shared.db.models import Invitation, PasswordResetToken, User
@@ -37,23 +37,30 @@ from zellovest_shared.security.jwt import create_refresh_token, create_user_acce
 from zellovest_shared.security.passwords import hash_password, verify_password
 from zellovest_ingestion.api.deps import get_current_user, get_db_session
 from zellovest_ingestion.config import get_ingestion_api_settings
-from zellovest_ingestion.services.password_reset_email import send_password_reset_email
+from zellovest_ingestion.services.password_reset_email import (
+    send_initial_setup_email,
+    send_password_reset_email,
+)
 from zellovest_ingestion.schemas.auth import (
     AuthResponse,
     InviteAcceptRequest,
     InviteCreateRequest,
     InviteResponse,
     InviteValidateResponse,
+    InitialSetupRequest,
     LoginRequest,
     PasswordResetCompleteRequest,
     PasswordResetRequest,
     RefreshRequest,
+    SetupLinkResponse,
+    SetupStatusResponse,
     UserResponse,
 )
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/auth", tags=["auth"])
 bearer_scheme = HTTPBearer(auto_error=False)
+
 
 def _invite_ttl_days() -> int:
     """Invite lifetime in days (env-overridable, safe default of 7)."""
@@ -65,6 +72,7 @@ def _invite_ttl_days() -> int:
 
 INVITE_TTL_DAYS = _invite_ttl_days()
 PASSWORD_RESET_TTL_MINUTES = 30
+INITIAL_SETUP_TTL_MINUTES = 30
 
 
 def _to_user_response(user: User) -> UserResponse:
@@ -125,6 +133,147 @@ def _invite_error() -> HTTPException:
     """Enumeration-safe error for invalid/used/expired invite links."""
     return HTTPException(
         status_code=status.HTTP_404_NOT_FOUND, detail="This invite link is invalid or expired."
+    )
+
+
+async def _initial_setup_available(session: AsyncSession) -> bool:
+    """Return whether a configured initial account can still be created."""
+    settings = get_ingestion_api_settings()
+    if not settings.initial_admin_email or not settings.email_smtp_host or not settings.email_from:
+        return False
+    result = await session.execute(select(User.id).where(User.is_demo.is_(False)).limit(1))
+    return result.first() is None
+
+
+@router.get("/setup/status", response_model=SetupStatusResponse)
+async def initial_setup_status(
+    session: AsyncSession = Depends(get_db_session),
+) -> SetupStatusResponse:
+    """Expose whether first account setup is configured and still open."""
+    return SetupStatusResponse(available=await _initial_setup_available(session))
+
+
+@router.post("/setup/link", response_model=SetupLinkResponse, status_code=status.HTTP_202_ACCEPTED)
+async def request_initial_setup_link(
+    session: AsyncSession = Depends(get_db_session),
+) -> SetupLinkResponse:
+    """Email a single-use setup link to the deployment's configured owner."""
+    settings = get_ingestion_api_settings()
+    await session.execute(text("SELECT pg_advisory_xact_lock(734291851)"))
+    if not await _initial_setup_available(session):
+        raise HTTPException(status_code=404, detail="Initial setup is unavailable.")
+    email = normalize_email(settings.initial_admin_email)
+    if not validate_email(email):
+        logger.error("initial_setup_email_invalid")
+        raise HTTPException(status_code=503, detail="Initial setup is not configured correctly.")
+
+    now = datetime.now(UTC)
+    raw_token = generate_invite_token()
+    # Null inviter marks this as a first-account setup token. Older links are
+    # expired before replacing them; the recipient address is config-owned.
+    pending = await session.execute(
+        select(Invitation).where(
+            Invitation.invited_by_user_id.is_(None),
+            Invitation.accepted_at.is_(None),
+            Invitation.expires_at > now,
+        )
+    )
+    if pending.scalars().first() is not None:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="A setup link was recently sent. Check the configured account email.",
+        )
+    invitation = Invitation(
+        email=email,
+        token_hash=hash_invite_token(raw_token),
+        invited_by_user_id=None,
+        tenant_id=os.environ.get("TENANT_ID", "default-org"),
+        expires_at=now + timedelta(minutes=INITIAL_SETUP_TTL_MINUTES),
+    )
+    session.add(invitation)
+    link = f"{settings.frontend_url.rstrip('/')}/setup?token={quote(raw_token)}"
+    try:
+        await session.commit()
+        await run_in_threadpool(send_initial_setup_email, settings, email, link)
+    except Exception as exc:
+        invitation.expires_at = datetime.now(UTC)
+        await session.commit()
+        logger.error("initial_setup_email_failed", error_class=type(exc).__name__)
+        raise HTTPException(
+            status_code=502, detail="Unable to send the setup email. Please try again later."
+        ) from exc
+    logger.info("initial_setup_link_sent")
+    return SetupLinkResponse(
+        message="If setup is available, a link has been sent to the configured account email."
+    )
+
+
+@router.get("/setup/validate", response_model=InviteValidateResponse)
+async def validate_initial_setup_link(
+    token: str = Query(min_length=16, max_length=128),
+    session: AsyncSession = Depends(get_db_session),
+) -> InviteValidateResponse:
+    """Validate a live first-account setup token without revealing state."""
+    invitation = await get_invite_by_token(session, token)
+    now = datetime.now(UTC)
+    expires_at = invitation.expires_at if invitation else None
+    if expires_at is not None and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    if (
+        invitation is None
+        or invitation.invited_by_user_id is not None
+        or invitation.accepted_at is not None
+        or expires_at <= now
+        or not await _initial_setup_available(session)
+    ):
+        raise _invite_error()
+    return InviteValidateResponse(email=invitation.email, expires_at=expires_at.isoformat())
+
+
+@router.post("/setup/complete", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+async def complete_initial_setup(
+    body: InitialSetupRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> AuthResponse:
+    """Create and sign in the first procurement team member exactly once."""
+    # Serialize claims so two requests cannot both pass the empty-user check.
+    await session.execute(text("SELECT pg_advisory_xact_lock(734291851)"))
+    invitation = await get_invite_by_token(session, body.token)
+    now = datetime.now(UTC)
+    expires_at = invitation.expires_at if invitation else None
+    if expires_at is not None and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    if (
+        invitation is None
+        or invitation.invited_by_user_id is not None
+        or invitation.accepted_at is not None
+        or expires_at <= now
+        or not await _initial_setup_available(session)
+        or normalize_email(invitation.email)
+        != normalize_email(get_ingestion_api_settings().initial_admin_email)
+    ):
+        raise _invite_error()
+    try:
+        user = await create_user(
+            session,
+            email=invitation.email,
+            password=body.password,
+            name=body.name,
+            tenant_id=invitation.tenant_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    invitation.accepted_at = now
+    await session.commit()
+    await session.refresh(user)
+    logger.info("initial_account_created", user_id=str(user.id))
+    token = create_user_access_token(str(user.id), user.email, user.tenant_id, user.role)
+    return AuthResponse(
+        access_token=token,
+        expires_in_minutes=_expiry_minutes(),
+        refresh_token=create_refresh_token(str(user.id), user.email, user.tenant_id),
+        user=_to_user_response(user),
     )
 
 

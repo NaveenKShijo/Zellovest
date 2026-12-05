@@ -27,6 +27,7 @@ class IngestionAPISettings(BaseSettings):
     email_smtp_username: str = Field(default="", alias="EMAIL_SMTP_USERNAME")
     email_smtp_password: str = Field(default="", alias="EMAIL_SMTP_PASSWORD")
     email_from: str = Field(default="", alias="EMAIL_FROM")
+    initial_admin_email: str = Field(default="", alias="INITIAL_ADMIN_EMAIL")
 
     # Database
     database_url: str = Field(alias="DATABASE_URL")

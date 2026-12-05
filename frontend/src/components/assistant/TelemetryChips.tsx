@@ -80,7 +80,7 @@ export const TelemetryChips: React.FC<TelemetryChipsProps> = ({
           }}
         >
           <span>✓</span>
-          <span>MCP Host Grounded</span>
+          <span>Completed</span>
         </span>
       )}
 

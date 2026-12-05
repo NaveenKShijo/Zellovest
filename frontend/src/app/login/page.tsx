@@ -1,8 +1,9 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/contexts/AuthContext';
+import { requestInitialSetupLink } from '@/lib/auth';
 
 /**
  * Login page: custom email/password sign-in (invite-only onboarding —
@@ -17,6 +18,31 @@ export default function LoginPage() {
   const { login, isLoggingIn, error } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [setupAvailable, setSetupAvailable] = useState(false);
+  const [setupMessage, setSetupMessage] = useState('');
+  const [setupBusy, setSetupBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`${process.env.NEXT_PUBLIC_API_BASE || '/api'}/v1/auth/setup/status`, { cache: 'no-store' })
+      .then((response) => response.ok ? response.json() as Promise<{ available: boolean }> : null)
+      .then((data) => { if (!cancelled && data) setSetupAvailable(data.available); })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, []);
+
+  const onRequestSetup = async () => {
+    setSetupBusy(true);
+    setSetupMessage('');
+    try {
+      setSetupMessage(await requestInitialSetupLink());
+    } catch (err) {
+      setSetupMessage(err instanceof Error ? err.message : 'Could not send the setup link.');
+    } finally {
+      setSetupBusy(false);
+    }
+  };
 
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -138,22 +164,42 @@ export default function LoginPage() {
           </label>
           <label style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
             Password
-            <input
-              type="password"
-              required
-              autoComplete="current-password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
-              style={{
-                marginTop: '6px',
-                width: '100%',
-                padding: '11px 12px',
-                borderRadius: 'var(--radius-sm)',
-                border: '1px solid var(--border-subtle)',
-                fontSize: '14px',
-              }}
-            />
+            <div style={{ position: 'relative', marginTop: '6px' }}>
+              <input
+                type={showPassword ? 'text' : 'password'}
+                required
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                style={{
+                  width: '100%',
+                  padding: '11px 58px 11px 12px',
+                  borderRadius: 'var(--radius-sm)',
+                  border: '1px solid var(--border-subtle)',
+                  fontSize: '14px',
+                }}
+              />
+              <button
+                type="button"
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                aria-pressed={showPassword}
+                onClick={() => setShowPassword((visible) => !visible)}
+                style={{
+                  position: 'absolute',
+                  top: '50%',
+                  right: '10px',
+                  transform: 'translateY(-50%)',
+                  color: 'var(--text-secondary)',
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  background: 'transparent',
+                  cursor: 'pointer',
+                }}
+              >
+                {showPassword ? 'Hide' : 'Show'}
+              </button>
+            </div>
           </label>
           <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '-4px' }}>
             <a href="/forgot-password" style={{ fontSize: '12px', color: 'var(--color-brand)', fontWeight: 600 }}>
@@ -180,9 +226,18 @@ export default function LoginPage() {
           </button>
         </form>
 
-        <p style={{ marginTop: '18px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
-          New to the team? Ask a member for an invite link.
-        </p>
+        {setupAvailable ? (
+          <div style={{ marginTop: '18px' }}>
+            <button type="button" onClick={onRequestSetup} disabled={setupBusy} style={{ color: 'var(--color-brand)', fontWeight: 700, fontSize: '12.5px', background: 'transparent', cursor: setupBusy ? 'wait' : 'pointer' }}>
+              {setupBusy ? 'Sending setup link…' : 'Set up this Zellovest workspace'}
+            </button>
+            {setupMessage && <p role="status" style={{ marginTop: '8px', fontSize: '12px', color: 'var(--text-secondary)' }}>{setupMessage}</p>}
+          </div>
+        ) : (
+          <p style={{ marginTop: '18px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
+            New to the team? Ask a member for an invite link.
+          </p>
+        )}
 
         <p
           style={{

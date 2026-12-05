@@ -119,6 +119,38 @@ export async function acceptInviteRequest(token: string, name: string, password:
   return (await response.json()) as AuthResponse;
 }
 
+/** Ask the backend to email a single-use first-account setup link. */
+export async function requestInitialSetupLink(): Promise<string> {
+  const response = await fetch(`${API_BASE}/v1/auth/setup/link`, { method: 'POST' });
+  if (!response.ok) throw new Error(await parseError(response));
+  const body = (await response.json()) as { message: string };
+  return body.message;
+}
+
+/** Validate the expiring first-account setup token. */
+export async function validateInitialSetupRequest(token: string): Promise<InviteStatus> {
+  const response = await fetch(`${API_BASE}/v1/auth/setup/validate?token=${encodeURIComponent(token)}`, {
+    cache: 'no-store',
+  });
+  if (!response.ok) throw new Error(await parseError(response));
+  return (await response.json()) as InviteStatus;
+}
+
+/** Create the initial account and return its authenticated session. */
+export async function completeInitialSetupRequest(
+  token: string,
+  name: string,
+  password: string,
+): Promise<AuthResponse> {
+  const response = await fetch(`${API_BASE}/v1/auth/setup/complete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token, name, password }),
+  });
+  if (!response.ok) throw new Error(await parseError(response));
+  return (await response.json()) as AuthResponse;
+}
+
 export async function refreshTokenRequest(refreshToken: string): Promise<AuthResponse> {
   const response = await fetch(`${API_BASE}/v1/auth/refresh`, {
     method: 'POST',

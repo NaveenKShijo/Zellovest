@@ -974,14 +974,3 @@ def train_and_publish(
     event_name = "seat_model_promoted" if not shadow_only else "seat_model_shadow_published"
     logger.info(event_name, **result)
     return result
-
-
-def main(argv: list[str] | None = None) -> int:
-    """Route legacy training invocations through the complete prior-driven pipeline."""
-    from zellovest_workers.ml.pipeline import main as pipeline_main
-
-    return pipeline_main(argv)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

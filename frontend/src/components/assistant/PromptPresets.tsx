@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { PRD_PROMPT_PRESETS, PromptPresetItem } from '@/lib/askAiMockKnowledge';
+import { PRD_PROMPT_PRESETS, PromptPresetItem } from '@/lib/askAiPrompts';
 
 interface PromptPresetsProps {
   onSelectPrompt: (prompt: string) => void;

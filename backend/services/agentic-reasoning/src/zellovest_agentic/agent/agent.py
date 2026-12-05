@@ -25,7 +25,7 @@ from zellovest_shared.logging_conf import get_logger
 from zellovest_shared.mcp_confirmation import mint_confirmation_token
 from zellovest_shared.mcp_contracts import ToolContract
 
-from zellovest_agentic.agent.conversation import ConversationStore
+from zellovest_agentic.agent.conversation import ConversationStore, ConversationUnavailable
 from zellovest_agentic.agent.executor import ExecutionResult, PlanExecutor
 from zellovest_agentic.agent.planner import AgentPlanner
 from zellovest_agentic.agent.synthesizer import AnswerSynthesizer, SynthesizedAnswer
@@ -116,7 +116,7 @@ class AskAIAgent:
         context: dict[str, Any] | None = None,
         conversation_id: str | uuid.UUID | None = None,
         user_id: str | uuid.UUID | None = None,
-        auto_execute_actions: bool = True,
+        auto_execute_actions: bool = False,
         emit: EmitFn | None = None,
     ) -> AgentAnswer:
         """Answer one question end to end.
@@ -145,199 +145,209 @@ class AskAIAgent:
             context=context,
             question=question,
         )
-        await _emit(
-            emit,
-            {
-                "type": "start",
-                "conversation_id": str(conversation_uuid),
-                "trace_id": trace_id,
-            },
-        )
-        history = await self.store.history(
-            tenant_id=identity.tenant_id,
-            conversation_id=conversation_uuid,
-            limit=self.settings.agent_history_turns,
-        )
-        await self.store.append_user(
-            tenant_id=identity.tenant_id,
-            conversation_id=conversation_uuid,
-            user_id=user_id,
-            content=question,
-            correlation_id=identity.correlation_id,
-        )
-
-        registry = self.pool.registry_for(identity.role)
-        with trace_span(
-            "ask_ai.plan",
-            {
-                "trace_id": trace_id,
-                "tenant_id": identity.tenant_id,
-                "role": identity.role,
-                "history_turns": len(history),
-            },
-        ) as plan_span:
-            plan = await asyncio.to_thread(
-                self.planner.plan,
-                question=question,
-                context=context,
-                history=history,
-                registry=registry,
+        async with self.store.turn_lock(
+            tenant_id=identity.tenant_id, conversation_id=conversation_uuid,
+        ):
+            stored_context = await self.store.context(
+                tenant_id=identity.tenant_id, user_id=user_id,
+                conversation_id=conversation_uuid, update=context,
             )
-            if plan_span:
-                plan_span.update(
-                    metadata={
-                        "intent": plan.intent,
-                        "source": plan.source,
-                        "tools": [step.tool for step in plan.steps],
-                    }
-                )
-        await _emit(
-            emit,
-            {
-                "type": "plan",
-                "intent": plan.intent,
-                "source": plan.source,
-                "tools": [step.tool for step in plan.steps],
-                "needs_clarification": plan.needs_clarification,
-            },
-        )
-
-        with trace_span(
-            "ask_ai.execute",
-            {
-                "trace_id": trace_id,
-                "tenant_id": identity.tenant_id,
-                "intent": plan.intent,
-                "steps": len(plan.steps),
-            },
-        ) as execution_span:
-            try:
-                execution = await self.executor.execute(
-                    plan,
-                    identity,
-                    auto_execute_actions=auto_execute_actions,
-                )
-            except Exception as exc:
-                logger.exception(
-                    "ask_ai_execution_failed",
-                    tenant_id=identity.tenant_id,
-                    correlation_id=identity.correlation_id,
-                    error_class=type(exc).__name__,
-                )
-                execution = ExecutionResult(
-                    data_gaps=[
-                        DataGap(
-                            code="internal",
-                            message="tool execution failed; no domain data was changed",
-                        )
-                    ]
-                )
-            if execution_span:
-                execution_span.update(
-                    metadata={
-                        "evidence": len(execution.evidence),
-                        "gaps": len(execution.data_gaps),
-                        "actions": len(execution.proposed_actions),
-                    }
-                )
-        for call in execution.tool_calls:
+            effective_context = context if context is not None else stored_context
             await _emit(
                 emit,
                 {
-                    "type": "tool",
-                    "tool": call.tool,
-                    "server": call.server,
-                    "risk_class": call.risk_class,
-                    "success": call.success,
-                    "error": call.error,
+                    "type": "start",
+                    "conversation_id": str(conversation_uuid),
+                    "trace_id": trace_id,
                 },
             )
-        if execution.proposed_actions:
-            await _emit(
-                emit,
-                {
-                    "type": "actions",
-                    "proposed_actions": [
-                        action.model_dump(mode="json")
-                        for action in execution.proposed_actions
-                    ],
-                },
+            history = await self.store.history(
+                tenant_id=identity.tenant_id,
+                conversation_id=conversation_uuid,
+                user_id=user_id,
+                limit=self.settings.agent_history_turns,
             )
-        await _emit(emit, {"type": "status", "stage": "synthesizing"})
+            user_message_id = await self.store.append_user(
+                tenant_id=identity.tenant_id,
+                conversation_id=conversation_uuid,
+                user_id=user_id,
+                content=question,
+                correlation_id=identity.correlation_id,
+            )
 
-        with trace_span(
-            "ask_ai.synthesize",
-            {
-                "trace_id": trace_id,
-                "tenant_id": identity.tenant_id,
-                "evidence": len(execution.evidence),
-            },
-        ) as synthesis_span:
-            synthesis: SynthesizedAnswer = await asyncio.to_thread(
-                self.synthesizer.synthesize,
-                question=question,
-                plan=plan,
-                execution=execution,
-                history=history,
-            )
-            if synthesis_span:
-                synthesis_span.update(
-                    metadata={
-                        "source": synthesis.source,
-                        "citations": len(synthesis.citations),
-                        "confidence": synthesis.confidence,
-                    }
+            registry = self.pool.registry_for(identity.role)
+            with trace_span(
+                "ask_ai.plan",
+                {
+                    "trace_id": trace_id,
+                    "tenant_id": identity.tenant_id,
+                    "role": identity.role,
+                    "history_turns": len(history),
+                },
+            ) as plan_span:
+                plan = await asyncio.to_thread(
+                    self.planner.plan,
+                    question=question,
+                    context=effective_context,
+                    history=history,
+                    registry=registry,
                 )
-        await _emit(emit, {"type": "token", "content": synthesis.answer})
-        if execution.data_gaps:
+                if plan_span:
+                    plan_span.update(
+                        metadata={
+                            "intent": plan.intent,
+                            "source": plan.source,
+                            "tools": [step.tool for step in plan.steps],
+                        }
+                    )
             await _emit(
                 emit,
                 {
-                    "type": "gaps",
-                    "data_gaps": [gap.model_dump(mode="json") for gap in execution.data_gaps],
+                    "type": "plan",
+                    "intent": plan.intent,
+                    "source": plan.source,
+                    "tools": [step.tool for step in plan.steps],
+                    "needs_clarification": plan.needs_clarification,
                 },
             )
 
-        processing_time_ms = int((time.perf_counter() - started) * 1000)
-        answer = AgentAnswer(
-            answer=synthesis.answer,
-            conversation_id=conversation_uuid,
-            citations=synthesis.citations,
-            tool_calls=execution.tool_calls,
-            confidence=synthesis.confidence,
-            evidence=execution.evidence,
-            proposed_actions=execution.proposed_actions,
-            data_gaps=execution.data_gaps,
-            sections=synthesis.sections,
-            intent=plan.intent,
-            plan_source=plan.source,
-            processing_time_ms=processing_time_ms,
-            trace_id=trace_id,
-            synthesis_source=synthesis.source,
-        )
-        await self.store.append_assistant(
-            tenant_id=identity.tenant_id,
-            conversation_id=conversation_uuid,
-            user_id=user_id,
-            content=answer.answer,
-            correlation_id=identity.correlation_id,
-            payload=self._payload(answer),
-        )
-        logger.info(
-            "ask_ai_answered",
-            tenant_id=identity.tenant_id,
-            correlation_id=identity.correlation_id,
-            trace_id=trace_id,
-            intent=plan.intent,
-            plan_source=plan.source,
-            synthesis_source=synthesis.source,
-            tools=[call.tool for call in execution.tool_calls],
-            evidence_count=len(execution.evidence),
-            gap_count=len(execution.data_gaps),
-            proposed_actions=len(execution.proposed_actions),
-            processing_time_ms=processing_time_ms,
-        )
-        return answer
+            with trace_span(
+                "ask_ai.execute",
+                {
+                    "trace_id": trace_id,
+                    "tenant_id": identity.tenant_id,
+                    "intent": plan.intent,
+                    "steps": len(plan.steps),
+                },
+            ) as execution_span:
+                try:
+                    execution = await self.executor.execute(
+                        plan,
+                        identity,
+                        auto_execute_actions=auto_execute_actions,
+                    )
+                except Exception as exc:
+                    logger.exception(
+                        "ask_ai_execution_failed",
+                        tenant_id=identity.tenant_id,
+                        correlation_id=identity.correlation_id,
+                        error_class=type(exc).__name__,
+                    )
+                    execution = ExecutionResult(
+                        data_gaps=[
+                            DataGap(
+                                code="internal",
+                                message="Tool execution stopped unexpectedly; check action status before retrying.",
+                            )
+                        ]
+                    )
+                if execution_span:
+                    execution_span.update(
+                        metadata={
+                            "evidence": len(execution.evidence),
+                            "gaps": len(execution.data_gaps),
+                            "actions": len(execution.proposed_actions),
+                        }
+                    )
+            for call in execution.tool_calls:
+                await _emit(
+                    emit,
+                    {
+                        "type": "tool",
+                        "tool": call.tool,
+                        "server": call.server,
+                        "risk_class": call.risk_class,
+                        "success": call.success,
+                        "error": call.error,
+                    },
+                )
+            if execution.proposed_actions:
+                await _emit(
+                    emit,
+                    {
+                        "type": "actions",
+                        "proposed_actions": [
+                            action.model_dump(mode="json")
+                            for action in execution.proposed_actions
+                        ],
+                    },
+                )
+            await _emit(emit, {"type": "status", "stage": "synthesizing"})
+
+            with trace_span(
+                "ask_ai.synthesize",
+                {
+                    "trace_id": trace_id,
+                    "tenant_id": identity.tenant_id,
+                    "evidence": len(execution.evidence),
+                },
+            ) as synthesis_span:
+                synthesis: SynthesizedAnswer = await asyncio.to_thread(
+                    self.synthesizer.synthesize,
+                    question=question,
+                    plan=plan,
+                    execution=execution,
+                    history=history,
+                )
+                if synthesis_span:
+                    synthesis_span.update(
+                        metadata={
+                            "source": synthesis.source,
+                            "citations": len(synthesis.citations),
+                            "confidence": synthesis.confidence,
+                        }
+                    )
+            await _emit(emit, {"type": "token", "content": synthesis.answer})
+            if execution.data_gaps:
+                await _emit(
+                    emit,
+                    {
+                        "type": "gaps",
+                        "data_gaps": [gap.model_dump(mode="json") for gap in execution.data_gaps],
+                    },
+                )
+
+            processing_time_ms = int((time.perf_counter() - started) * 1000)
+            answer = AgentAnswer(
+                answer=synthesis.answer,
+                conversation_id=conversation_uuid,
+                citations=synthesis.citations,
+                tool_calls=execution.tool_calls,
+                confidence=synthesis.confidence,
+                evidence=execution.evidence,
+                proposed_actions=execution.proposed_actions,
+                data_gaps=execution.data_gaps,
+                sections=synthesis.sections,
+                intent=plan.intent,
+                plan_source=plan.source,
+                processing_time_ms=processing_time_ms,
+                trace_id=trace_id,
+                synthesis_source=synthesis.source,
+            )
+            await self.store.append_assistant(
+                tenant_id=identity.tenant_id,
+                conversation_id=conversation_uuid,
+                user_id=user_id,
+                content=answer.answer,
+                correlation_id=identity.correlation_id,
+                payload=self._payload(answer),
+                user_message_id=user_message_id,
+            )
+            logger.info(
+                "ask_ai_answered",
+                tenant_id=identity.tenant_id,
+                correlation_id=identity.correlation_id,
+                trace_id=trace_id,
+                intent=plan.intent,
+                plan_source=plan.source,
+                synthesis_source=synthesis.source,
+                tools=[call.tool for call in execution.tool_calls],
+                evidence_count=len(execution.evidence),
+                gap_count=len(execution.data_gaps),
+                proposed_actions=len(execution.proposed_actions),
+                processing_time_ms=processing_time_ms,
+            )
+            return answer
 
     @staticmethod
     def _payload(answer: AgentAnswer) -> dict[str, Any]:
@@ -355,6 +365,7 @@ class AskAIAgent:
             "intent": answer.intent,
             "plan_source": answer.plan_source,
             "trace_id": answer.trace_id,
+            "processing_time_ms": answer.processing_time_ms,
         }
 
 
@@ -476,6 +487,18 @@ class ActionService:
             or str(prepared.get("idempotency_key") or "")
             or self.pool.derive_idempotency_key(tool, prepared, identity)
         )
+        if conversation_id is not None:
+            proposal = await self.store.find_action(
+                tenant_id=identity.tenant_id, user_id=user_id,
+                conversation_id=conversation_id, tool=tool,
+                arguments=arguments, idempotency_key=key,
+            )
+            if proposal.executed:
+                return {
+                    "tool": tool, "server": contract.server, "risk_class": contract.risk_class,
+                    "success": True, "result": proposal.result, "error": None,
+                    "expires_at": None, "conversation_id": conversation_id, "warning": None,
+                }
         prepared["idempotency_key"] = key
         prepared.pop("confirmation_token", None)
         prepared["dry_run"] = False
@@ -505,30 +528,19 @@ class ActionService:
             parsed_conversation = uuid.UUID(str(conversation_id)) if conversation_id else None
         except (ValueError, TypeError):
             parsed_conversation = None
+        warning = None
         if parsed_conversation is not None:
             conversation_uuid = parsed_conversation
-            await self.store.append_assistant(
-                tenant_id=identity.tenant_id,
-                conversation_id=conversation_uuid,
-                user_id=user_id,
-                content=f"Confirmed action {tool}: {result.data.get('summary', 'completed')}",
-                correlation_id=identity.correlation_id,
-                payload={
-                    "action": {
-                        "tool": tool,
-                        "risk_class": contract.risk_class,
-                        "arguments": prepared,
-                        "result": result.data,
-                        "note": note,
-                        "confirmed_by": identity.actor_id,
-                        "expires_at": (
-                            datetime.fromtimestamp(expires_at, UTC).isoformat()
-                            if expires_at is not None
-                            else None
-                        ),
-                    }
-                },
-            )
+            try:
+                await self.store.record_action_result(
+                    tenant_id=identity.tenant_id, conversation_id=conversation_uuid,
+                    user_id=user_id, tool=tool, idempotency_key=key, result=result.data,
+                    confirmed_by=identity.actor_id, note=note,
+                )
+            except (ConversationUnavailable, LookupError):
+                logger.exception("ask_ai_action_result_not_recorded", tool=tool,
+                                 tenant_id=identity.tenant_id)
+                warning = "The action completed, but its result could not be saved to the conversation."
         logger.info(
             "ask_ai_action_confirmed",
             tenant_id=identity.tenant_id,
@@ -551,6 +563,7 @@ class ActionService:
                 else None
             ),
             "conversation_id": conversation_uuid,
+            "warning": warning,
         }
 
 

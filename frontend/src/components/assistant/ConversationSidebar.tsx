@@ -11,6 +11,12 @@ interface ConversationSidebarProps {
   onDeleteConversation?: (id: string) => void;
   isOpen: boolean;
   onToggle: () => void;
+  historyError: string | null;
+  isLoading: boolean;
+  hasMore: boolean;
+  onLoadMore: () => void;
+  onRetry: () => void;
+  className?: string;
 }
 
 /**
@@ -23,6 +29,12 @@ export const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
   onNewConversation,
   isOpen,
   onToggle,
+  historyError,
+  isLoading,
+  hasMore,
+  onLoadMore,
+  onRetry,
+  className,
 }) => {
   const [search, setSearch] = useState('');
 
@@ -32,6 +44,7 @@ export const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
 
   return (
     <aside
+      className={className}
       style={{
         width: isOpen ? '280px' : '0px',
         minWidth: isOpen ? '280px' : '0px',
@@ -108,7 +121,8 @@ export const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
           type="text"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search history…"
+          placeholder="Search loaded chats…"
+          aria-label="Search loaded chats"
           style={{
             width: '100%',
             padding: '6px 10px',
@@ -124,6 +138,11 @@ export const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
 
       {/* Conversation List */}
       <div style={{ flex: 1, overflowY: 'auto', padding: '8px' }}>
+        {historyError && (
+          <p role="alert" style={{ fontSize: '12px', color: '#a22' }}>
+            {historyError} <button type="button" onClick={onRetry}>Retry</button>
+          </p>
+        )}
         {filtered.length === 0 ? (
           <div style={{ padding: '24px 12px', textAlign: 'center', color: '#97919e', fontSize: '12px' }}>
             {conversations.length === 0 ? 'No previous chats yet' : 'No matching chats'}
@@ -134,10 +153,13 @@ export const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
             const displayTitle = conv.title || conv.question || 'Untitled inquiry';
 
             return (
-              <div
+              <button
+                type="button"
                 key={conv.conversation_id}
                 onClick={() => onSelectConversation(conv.conversation_id)}
+                aria-current={isActive ? 'true' : undefined}
                 style={{
+                  display: 'block', width: '100%', textAlign: 'left', font: 'inherit',
                   padding: '10px 11px',
                   borderRadius: '9px',
                   marginBottom: '4px',
@@ -198,9 +220,14 @@ export const ConversationSidebar: React.FC<ConversationSidebarProps> = ({
                     </span>
                   )}
                 </div>
-              </div>
+              </button>
             );
           })
+        )}
+        {hasMore && (
+          <button type="button" onClick={onLoadMore} disabled={isLoading}>
+            {isLoading ? 'Loading…' : 'Load more chats'}
+          </button>
         )}
       </div>
     </aside>

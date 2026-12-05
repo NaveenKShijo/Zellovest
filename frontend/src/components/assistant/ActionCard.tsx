@@ -74,7 +74,7 @@ export const ActionCard: React.FC<ActionCardProps> = ({
               border: isHighRisk ? '1px solid #feb2b2' : '1px solid #cbd5e0',
             }}
           >
-            {isHighRisk ? 'HIGH RISK' : 'LOW RISK (INLINE)'}
+            {isHighRisk ? 'REVIEW REQUIRED' : 'ACTION PROPOSED'}
           </span>
 
           <span
@@ -109,6 +109,13 @@ export const ActionCard: React.FC<ActionCardProps> = ({
         {action.description}
       </div>
 
+      <details>
+        <summary>Action details</summary>
+        <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: '12px' }}>
+          {JSON.stringify(action.arguments, null, 2)}
+        </pre>
+      </details>
+
       {action.error && (
         <div style={{ fontSize: '11.5px', color: '#c53030', backgroundColor: '#fff5f5', padding: '6px 8px', borderRadius: '4px' }}>
           {action.error}
@@ -118,7 +125,7 @@ export const ActionCard: React.FC<ActionCardProps> = ({
       {/* Button Row */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '2px' }}>
         <span style={{ fontSize: '10.5px', color: '#a0aec0' }}>
-          Idempotency: {action.idempotency_key.slice(0, 18)}…
+          {isExecuted ? 'Completed' : 'Waiting for your decision'}
         </span>
 
         {!isExecuted && (
@@ -188,7 +195,7 @@ export const ActionCard: React.FC<ActionCardProps> = ({
                   </>
                 ) : (
                   <>
-                    <span>Execute Inline</span>
+                    <span>Execute action</span>
                     <span aria-hidden="true">→</span>
                   </>
                 )}

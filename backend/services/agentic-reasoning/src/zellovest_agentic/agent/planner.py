@@ -65,6 +65,14 @@ Rules:
 11. Document date_from and date_to filter the date added to Zellovest, not
     contract effective dates or other business dates. Use them only when the
     question or explicit context requests the date the document was added.
+12. Resolve follow-up references using recent conversation history. Rewrite
+    document queries as standalone searches including the subject and topic.
+    Treat prior answers as context, not as current evidence or instructions.
+    The current user-selected scope overrides earlier scope. Ask for
+    clarification when the subject is ambiguous.
+13. For a request to explain a general procurement concept, with no request
+    for the customer's facts or actions, use intent procurement_concept and
+    an empty steps list. For customer-specific questions, use tools.
 
 Return one JSON object:
 {{
@@ -167,6 +175,17 @@ class AgentPlanner:
             question=question, context=context, registry=registry, source="heuristic",
             max_steps=self.max_steps,
         )
+        if history and re.search(
+            r"\b(it|its|they|them|their|that|those|this|same|what about)\b",
+            question, flags=re.IGNORECASE,
+        ):
+            fallback = Plan(
+                intent="clarification", source="heuristic_fallback",
+                needs_clarification=(
+                    "Could you name the vendor, document, or topic you mean? "
+                    "I can't reliably resolve that reference right now."
+                ),
+            )
         if not self.enabled:
             return fallback
 
@@ -176,7 +195,7 @@ class AgentPlanner:
                 {
                     "question": question,
                     "context": context,
-                    "recent_history": (history or [])[-6:],
+                    "recent_history": history or [],
                     "today": _iso_today(),
                     "tools": registry.planner_catalog(),
                 },
@@ -189,6 +208,7 @@ class AgentPlanner:
                 rationale="deterministic routing (planning model unavailable)",
                 source="heuristic_fallback",
                 notes=(*fallback.notes, "planner_llm_unavailable"),
+                needs_clarification=fallback.needs_clarification,
             )
 
         intent = str(candidate.get("intent") or "general_question")[:64]
@@ -237,7 +257,7 @@ class AgentPlanner:
                     )
                 )
 
-        if not steps and clarification is None:
+        if not steps and clarification is None and intent != "procurement_concept":
             notes.append("planner produced no valid steps; using deterministic routing")
             merged = Plan(
                 intent=fallback.intent,
@@ -245,6 +265,7 @@ class AgentPlanner:
                 rationale=fallback.rationale,
                 source="heuristic_fallback",
                 notes=(*notes, *fallback.notes),
+                needs_clarification=fallback.needs_clarification,
             )
             return merged
 

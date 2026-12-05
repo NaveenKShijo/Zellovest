@@ -79,11 +79,7 @@ cd backend
 docker compose --parallel 1 -f docker-compose.develop.yml up --build -d
 ```
 
-The development app opens at [localhost:3001](http://localhost:3001). Database migrations run automatically. Create the first procurement member from a second terminal in `backend/` (the script prompts for a password):
-
-```powershell
-docker compose -f docker-compose.develop.yml run --rm -v ./scripts:/app/scripts:ro migrate python scripts/seed_user.py --name "Your Name" --email you@company.com
-```
+The development app opens at [localhost:3001](http://localhost:3001). Database migrations run automatically. Configure `INITIAL_ADMIN_EMAIL` and SMTP settings in `backend/.env`; the login page then offers first-time setup and emails a short-lived, single-use link to that address. The recipient creates their own password. After the first non-demo account is created, initial setup closes and existing member invitations are used for onboarding teammates.
 
 Additional members join through invitations. The production Compose configuration uses published images and Traefik; use the development file above when building locally.
 

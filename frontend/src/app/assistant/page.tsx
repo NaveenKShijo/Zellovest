@@ -49,6 +49,13 @@ function AssistantContent() {
   const [question, setQuestion] = useState(() => searchParams.get('prompt') ?? '');
   const [isAsking, setIsAsking] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(true);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyTotal, setHistoryTotal] = useState(0);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [isLoadingHistory, setIsLoadingHistory] = useState(false);
+  const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const [loadedMessageCount, setLoadedMessageCount] = useState(0);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
 
   // Live SSE Streaming State
   const [streamingStage, setStreamingStage] = useState<string | null>(null);
@@ -56,6 +63,9 @@ function AssistantContent() {
   const [streamingToolCalls, setStreamingToolCalls] = useState<ToolCall[]>([]);
   const [streamingContent, setStreamingContent] = useState('');
   const abortControllerRef = useRef<AbortController | null>(null);
+  const requestGeneration = useRef(0);
+  const previewGeneration = useRef(0);
+  const activeConversationRef = useRef<string | null>(null);
 
   // Document Inspection Modal State (@ exact page + bbox)
   const [isDocModalOpen, setIsDocModalOpen] = useState(false);
@@ -79,6 +89,13 @@ function AssistantContent() {
   const [isExecutingAction, setIsExecutingAction] = useState(false);
 
   const messageEndRef = useRef<HTMLDivElement>(null);
+  const nearBottomRef = useRef(true);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+
+  useEffect(() => () => {
+    requestGeneration.current += 1;
+    abortControllerRef.current?.abort();
+  }, []);
 
   // 1. Initial Load: Vendors & Conversation History
   useEffect(() => {
@@ -96,11 +113,13 @@ function AssistantContent() {
     api.askAi
       .listConversations()
       .then((res) => {
-        if (!cancelled && res.conversations?.length) {
+        if (!cancelled) {
           setConversations(res.conversations);
+          setHistoryTotal(res.total);
+          setHistoryError(null);
         }
       })
-      .catch(() => {});
+      .catch(() => { if (!cancelled) setHistoryError('Could not load chat history.'); });
 
     return () => {
       cancelled = true;
@@ -109,56 +128,119 @@ function AssistantContent() {
 
   // 2. Auto-scroll on new messages or streaming tokens
   useEffect(() => {
-    messageEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (nearBottomRef.current) {
+      messageEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
   }, [messages, streamingContent, isAsking]);
 
   // 3. New Conversation
   const handleNewConversation = useCallback(() => {
+    requestGeneration.current += 1;
     if (isAsking && abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
     setActiveConversationId(null);
+    activeConversationRef.current = null;
+    previewGeneration.current += 1;
+    setIsHighRiskModalOpen(false);
+    setPendingHighRiskAction(null);
     setMessages([]);
+    setHasOlderMessages(false);
+    setLoadedMessageCount(0);
+    nearBottomRef.current = true;
+    setShowJumpToLatest(false);
     setQuestion('');
     setStreamingContent('');
     setStreamingStage(null);
     setStreamingIntent(null);
     setStreamingToolCalls([]);
     setIsAsking(false);
+    setIsLoadingHistory(false);
   }, [isAsking]);
 
   // 4. Select Conversation from History
   const handleSelectConversation = useCallback(
     async (id: string) => {
-      if (id === activeConversationId) return;
-      if (isAsking && abortControllerRef.current) {
+      const generation = ++requestGeneration.current;
+      if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }
       setIsAsking(false);
-      setActiveConversationId(id);
+      setStreamingContent('');
+      setStreamingStage(null);
+      setIsLoadingHistory(true);
 
       try {
         const history = await api.askAi.getConversation(id);
-        if (history?.messages) {
-          setMessages(history.messages);
+        if (generation !== requestGeneration.current) return;
+        setActiveConversationId(id);
+        activeConversationRef.current = id;
+        previewGeneration.current += 1;
+        setIsHighRiskModalOpen(false);
+        setPendingHighRiskAction(null);
+        nearBottomRef.current = true;
+        setShowJumpToLatest(false);
+        setMessages(history.messages ?? []);
+        setHasOlderMessages(Boolean(history.has_older_messages));
+        setLoadedMessageCount(history.messages?.length ?? 0);
+        setVendorId(typeof history.context?.vendor_id === 'string' ? history.context.vendor_id : '');
+        if (window.matchMedia('(max-width: 768px)').matches) setIsHistoryOpen(false);
+      } catch (error) {
+        if (generation === requestGeneration.current) {
+          notify.error('Could not open chat', error instanceof Error ? error.message : 'Please try again.');
         }
-      } catch {
-        // Fallback: look in local state
-        const found = conversations.find((c) => c.conversation_id === id);
-        if (found?.messages) {
-          setMessages(found.messages);
-        }
+      } finally {
+        if (generation === requestGeneration.current) setIsLoadingHistory(false);
       }
     },
-    [activeConversationId, api, isAsking, conversations]
+    [api, notify]
   );
+
+  const loadMoreHistory = async (reset = false) => {
+    setIsLoadingHistory(true);
+    try {
+      const page = reset ? 1 : historyPage + 1;
+      const result = await api.askAi.listConversations(page);
+      setConversations((current) => reset ? result.conversations : [...current, ...result.conversations]);
+      setHistoryPage(page);
+      setHistoryTotal(result.total);
+      setHistoryError(null);
+    } catch {
+      setHistoryError('Could not load chat history.');
+    } finally {
+      setIsLoadingHistory(false);
+    }
+  };
+
+  const loadOlderMessages = async () => {
+    if (!activeConversationId || isLoadingOlder || isAsking) return;
+    const generation = requestGeneration.current;
+    setIsLoadingOlder(true);
+    try {
+      const older = await api.askAi.getConversation(activeConversationId, loadedMessageCount);
+      if (generation !== requestGeneration.current) return;
+      nearBottomRef.current = false;
+      setMessages((current) => [...older.messages, ...current]);
+      setLoadedMessageCount((count) => count + older.messages.length);
+      setHasOlderMessages(Boolean(older.has_older_messages));
+    } catch (error) {
+      if (generation === requestGeneration.current) {
+        notify.error('Could not load earlier messages', error instanceof Error ? error.message : 'Please try again.');
+      }
+    } finally {
+      setIsLoadingOlder(false);
+    }
+  };
 
   // 5. Ask Question via Real-Time SSE Streaming
   const ask = async (value = question) => {
     const trimmed = value.trim();
-    if (!trimmed || isAsking) return;
+    if (!trimmed || isAsking || isLoadingHistory) return;
+    const generation = ++requestGeneration.current;
 
     setQuestion('');
+    nearBottomRef.current = true;
+    setShowJumpToLatest(false);
     const userMsgId = crypto.randomUUID();
     const userMsg: ConversationMessage = {
       message_id: userMsgId,
@@ -181,7 +263,7 @@ function AssistantContent() {
     let currentIntent: string | null = null;
     let currentTools: ToolCall[] = [];
     let currentActions: ProposedAction[] = [];
-    let resolvedConversationId = activeConversationId ?? crypto.randomUUID();
+    let resolvedConversationId = activeConversationId;
 
     try {
       const response = await api.askAi.stream(
@@ -189,12 +271,14 @@ function AssistantContent() {
         {
           vendorId: vendorId || undefined,
           conversationId: activeConversationId || undefined,
-          autoExecuteActions: true,
+          autoExecuteActions: false,
         },
         (event) => {
+          if (generation !== requestGeneration.current) return;
           if (event.type === 'start') {
             resolvedConversationId = event.conversation_id;
             setActiveConversationId(event.conversation_id);
+            activeConversationRef.current = event.conversation_id;
           } else if (event.type === 'plan') {
             currentIntent = event.intent;
             setStreamingIntent(event.intent);
@@ -221,6 +305,11 @@ function AssistantContent() {
         abortController.signal
       );
 
+      if (generation !== requestGeneration.current) return;
+      resolvedConversationId = response.conversation_id;
+      setActiveConversationId(resolvedConversationId);
+      activeConversationRef.current = resolvedConversationId;
+
       // Final assistant message
       const assistantMsg: ConversationMessage = {
         message_id: crypto.randomUUID(),
@@ -239,31 +328,31 @@ function AssistantContent() {
       };
 
       setMessages((current) => [...current, assistantMsg]);
-
-      // Update conversations history list
-      setConversations((current) => {
-        const existingIdx = current.findIndex((c) => c.conversation_id === resolvedConversationId);
-        const updatedEntry: ConversationHistory = {
-          conversation_id: resolvedConversationId,
-          question: trimmed,
-          answer: assistantMsg.content,
-          title: trimmed.slice(0, 48),
-          message_count: (existingIdx >= 0 ? current[existingIdx].message_count : 0) + 2,
-          created_at: new Date().toISOString(),
-          last_message_at: new Date().toISOString(),
-          messages: [...(existingIdx >= 0 ? current[existingIdx].messages : []), userMsg, assistantMsg],
-        };
-
-        if (existingIdx >= 0) {
-          const next = [...current];
-          next[existingIdx] = updatedEntry;
-          return next;
+      try {
+        const [history, list] = await Promise.all([
+          api.askAi.getConversation(resolvedConversationId),
+          api.askAi.listConversations(),
+        ]);
+        if (generation !== requestGeneration.current) return;
+        setMessages(history.messages);
+        setHasOlderMessages(Boolean(history.has_older_messages));
+        setLoadedMessageCount(history.messages.length);
+        setConversations(list.conversations);
+        setHistoryPage(1);
+        setHistoryTotal(list.total);
+        setHistoryError(null);
+      } catch {
+        if (generation === requestGeneration.current) {
+          setHistoryError('Could not refresh saved chat history.');
         }
-        return [updatedEntry, ...current];
-      });
+      }
     } catch (error) {
+      if (generation !== requestGeneration.current) return;
+      setMessages((current) => current.map((message) =>
+        message.message_id === userMsgId ? { ...message, status: 'interrupted' } : message
+      ));
       if (abortController.signal.aborted) {
-        notify.info('Stream Stopped', 'AI response generation was stopped.');
+        notify.info('Response stopped', 'You can retry the question.');
         return;
       }
       const message = error instanceof Error ? error.message : 'Could not answer this question.';
@@ -278,10 +367,12 @@ function AssistantContent() {
         },
       ]);
     } finally {
-      setIsAsking(false);
-      setStreamingContent('');
-      setStreamingStage(null);
-      abortControllerRef.current = null;
+      if (generation === requestGeneration.current) {
+        setIsAsking(false);
+        setStreamingContent('');
+        setStreamingStage(null);
+        abortControllerRef.current = null;
+      }
     }
   };
 
@@ -305,6 +396,7 @@ function AssistantContent() {
 
   // 6. Action Handlers: Low-Risk Inline Execution
   const handleExecuteLowRisk = async (action: ProposedAction) => {
+    const conversationAtStart = activeConversationId;
     try {
       const confirmRes = await api.askAi.confirmAction(action.tool, action.arguments, {
         idempotencyKey: action.idempotency_key,
@@ -314,8 +406,9 @@ function AssistantContent() {
 
       if (confirmRes.success) {
         notify.success('Action Executed', `${action.tool.replace(/_/g, ' ')} completed successfully.`);
+        if (confirmRes.warning) notify.error('Action result not saved', confirmRes.warning);
         // Mark action executed in message state
-        setMessages((current) =>
+        if (activeConversationRef.current === conversationAtStart) setMessages((current) =>
           current.map((msg) => ({
             ...msg,
             proposed_actions: msg.proposed_actions?.map((act) =>
@@ -327,28 +420,33 @@ function AssistantContent() {
         throw new Error(confirmRes.error || 'Execution failed');
       }
     } catch (err) {
-      notify.error('Action Failed', err instanceof Error ? err.message : 'Execution failed');
+      notify.error('Action status unknown', `${err instanceof Error ? err.message : 'The request failed.'} Check the destination before retrying.`);
     }
   };
 
   // 7. Action Handlers: High-Risk Human Confirmation Trigger & Modal
   const handleRequestHighRiskConfirm = async (action: ProposedAction) => {
+    const generation = ++previewGeneration.current;
     setPendingHighRiskAction(action);
+    setActionPreviewData(null);
     setIsHighRiskModalOpen(true);
     setIsLoadingPreview(true);
 
     try {
       const preview = await api.askAi.previewAction(action.tool, action.arguments);
-      setActionPreviewData(preview);
-    } catch {
-      // Preview fallback already provided in action.preview
+      if (generation === previewGeneration.current) setActionPreviewData(preview);
+    } catch (error) {
+      if (generation === previewGeneration.current) {
+        notify.error('Preview unavailable', error instanceof Error ? error.message : 'Please try again.');
+      }
     } finally {
-      setIsLoadingPreview(false);
+      if (generation === previewGeneration.current) setIsLoadingPreview(false);
     }
   };
 
   const handleConfirmHighRisk = async (note: string) => {
     if (!pendingHighRiskAction) return;
+    const conversationAtStart = activeConversationId;
     setIsExecutingAction(true);
 
     try {
@@ -367,8 +465,9 @@ function AssistantContent() {
           'Action Authorized & Executed',
           `Successfully authorized ${pendingHighRiskAction.tool.replace(/_/g, ' ')}.`
         );
+        if (confirmRes.warning) notify.error('Action result not saved', confirmRes.warning);
 
-        setMessages((current) =>
+        if (activeConversationRef.current === conversationAtStart) setMessages((current) =>
           current.map((msg) => ({
             ...msg,
             proposed_actions: msg.proposed_actions?.map((act) =>
@@ -385,7 +484,7 @@ function AssistantContent() {
         throw new Error(confirmRes.error || 'Confirmation failed');
       }
     } catch (err) {
-      notify.error('Authorization Error', err instanceof Error ? err.message : 'Action failed');
+      notify.error('Action status unknown', `${err instanceof Error ? err.message : 'The request failed.'} Check the destination before retrying.`);
       throw err;
     } finally {
       setIsExecutingAction(false);
@@ -422,12 +521,6 @@ function AssistantContent() {
             Evidence-grounded with strict human-in-the-loop governance.
           </p>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-          <div className={styles.indexBadge}>
-            <span style={{ color: '#2e7d32' }}>●</span>
-            <span>MCP Protocol Active (MCP-1, MCP-2, MCP-3)</span>
-          </div>
-        </div>
       </header>
 
       {/* Scope Bar */}
@@ -459,6 +552,7 @@ function AssistantContent() {
             id="vendor-scope"
             value={vendorId}
             onChange={(event) => setVendorId(event.target.value)}
+            disabled={isAsking}
           >
             <option value="">All enterprise suppliers</option>
             {vendors.map((v) => (
@@ -468,7 +562,7 @@ function AssistantContent() {
             ))}
           </select>
           <span className={styles.scopeHint}>
-            Context is injected into tool planning and document retrieval.
+            Scope applies to the next question and is saved with this chat.
           </span>
         </div>
 
@@ -496,12 +590,18 @@ function AssistantContent() {
       <div className={styles.workspaceLayout}>
         {/* Conversation History Drawer */}
         <ConversationSidebar
+          className={styles.historyPanel}
           isOpen={isHistoryOpen}
           onToggle={() => setIsHistoryOpen(false)}
           conversations={conversations}
           activeConversationId={activeConversationId}
           onSelectConversation={handleSelectConversation}
           onNewConversation={handleNewConversation}
+          historyError={historyError}
+          isLoading={isLoadingHistory}
+          hasMore={conversations.length < historyTotal}
+          onLoadMore={() => void loadMoreHistory()}
+          onRetry={() => void loadMoreHistory(true)}
         />
 
         {/* Workspace Center + Explorer */}
@@ -513,7 +613,7 @@ function AssistantContent() {
                 <div className={styles.panelIcon} aria-hidden="true">✦</div>
                 <div>
                   <h2 id="ask-heading">Ask AI Procurement Analyst</h2>
-                  <p>Streaming answers grounded in contracts, ledgers, and live telemetry.</p>
+                  <p>Ask about procurement, explore evidence, and review proposed actions.</p>
                 </div>
               </div>
 
@@ -525,7 +625,22 @@ function AssistantContent() {
             </div>
 
             {/* Messages Thread */}
-            <div className={styles.messages} aria-live="polite" aria-label="Conversation history">
+            <div
+              className={styles.messages}
+              aria-live="polite"
+              aria-label="Conversation history"
+              onScroll={(event) => {
+                const element = event.currentTarget;
+                const near = element.scrollHeight - element.scrollTop - element.clientHeight < 100;
+                nearBottomRef.current = near;
+                setShowJumpToLatest(!near);
+              }}
+            >
+              {hasOlderMessages && (
+                <button type="button" onClick={() => void loadOlderMessages()} disabled={isLoadingOlder || isAsking}>
+                  {isLoadingOlder ? 'Loading…' : 'Load earlier messages'}
+                </button>
+              )}
               {messages.length === 0 && !isAsking ? (
                 <div className={styles.emptyChat}>
                   <div className={styles.emptyMark}>✦</div>
@@ -553,6 +668,9 @@ function AssistantContent() {
                     >
                       <div className={styles.messageLabel}>
                         <span>{isUser ? 'You' : 'Ask AI Procurement Agent'}</span>
+                        <time dateTime={message.created_at}>
+                          {new Date(message.created_at).toLocaleString()}
+                        </time>
                       </div>
 
                       {/* Assistant Telemetry Chips */}
@@ -562,6 +680,15 @@ function AssistantContent() {
                           toolCalls={message.tool_calls}
                           processingTimeMs={message.processing_time_ms}
                         />
+                      )}
+
+                      {isUser && message.status === 'interrupted' && (
+                        <div role="status" style={{ fontSize: '12px', marginTop: '6px' }}>
+                          Response interrupted. Reopen this chat to check whether it finished.{' '}
+                          <button type="button" onClick={() => setQuestion(message.content)}>
+                            Retry question
+                          </button>
+                        </div>
                       )}
 
                       {/* Main Message Text / Markdown */}
@@ -631,8 +758,6 @@ function AssistantContent() {
                       {!isUser && message.processing_time_ms !== undefined && (
                         <div className={styles.responseMeta}>
                           <span>{(message.processing_time_ms / 1000).toFixed(1)}s elapsed</span>
-                          <span>·</span>
-                          <span>grounded via MCP host</span>
                         </div>
                       )}
                     </article>
@@ -646,7 +771,7 @@ function AssistantContent() {
                   <div className={styles.messageLabel}>
                     <span>Ask AI Procurement Agent</span>
                     <span style={{ color: 'var(--color-brand, #8a526f)', fontSize: '10.5px' }}>
-                      ● Streaming via SSE
+                      ● Working
                     </span>
                   </div>
 
@@ -664,10 +789,10 @@ function AssistantContent() {
                       <span className={styles.spinner} />
                       <span>
                         {streamingStage === 'executing_tools'
-                          ? 'Invoking MCP tools across PostgreSQL, RAG, and live telemetry…'
+                          ? 'Checking the relevant sources…'
                           : streamingStage === 'synthesizing'
-                          ? 'Synthesizing evidence-grounded answer…'
-                          : 'Planning inquiry execution steps…'}
+                          ? 'Preparing the answer…'
+                          : 'Understanding your question…'}
                       </span>
                     </div>
                   )}
@@ -676,6 +801,19 @@ function AssistantContent() {
 
               <div ref={messageEndRef} />
             </div>
+
+            {showJumpToLatest && (
+              <button
+                type="button"
+                onClick={() => {
+                  nearBottomRef.current = true;
+                  setShowJumpToLatest(false);
+                  messageEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+                }}
+              >
+                Jump to latest message
+              </button>
+            )}
 
             {/* Composer */}
             <form className={styles.composer} onSubmit={submitQuestion}>
@@ -687,7 +825,6 @@ function AssistantContent() {
                 onKeyDown={onQuestionKeyDown}
                 maxLength={2000}
                 rows={2}
-                disabled={isAsking}
               />
               <div className={styles.composerFooter}>
                 <span>Enter to send · Shift + Enter for newline</span>
@@ -728,12 +865,14 @@ function AssistantContent() {
 
       {/* High-Risk Action Confirmation Modal (Strict Human-in-the-Loop) */}
       <HighRiskActionModal
+        key={pendingHighRiskAction?.action_id ?? 'closed'}
         isOpen={isHighRiskModalOpen}
         action={pendingHighRiskAction}
         previewData={actionPreviewData}
         isLoadingPreview={isLoadingPreview}
         isExecuting={isExecutingAction}
         onClose={() => {
+          previewGeneration.current += 1;
           setIsHighRiskModalOpen(false);
           setPendingHighRiskAction(null);
         }}

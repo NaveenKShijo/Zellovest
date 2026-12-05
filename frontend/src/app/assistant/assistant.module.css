@@ -105,6 +105,7 @@
 }
 
 .workspaceLayout {
+  position: relative;
   display: flex;
   max-width: 1600px;
   height: calc(100vh - 185px);
@@ -496,6 +497,14 @@
 }
 
 @media (max-width: 768px) {
+  .historyPanel {
+    position: absolute;
+    z-index: 5;
+    top: 0;
+    left: 0;
+    box-shadow: 4px 0 20px rgb(42 31 54 / 12%);
+  }
+
   .page {
     padding: 16px 12px 28px;
   }

@@ -110,6 +110,7 @@ export interface ConversationMessage {
   confidence?: number;
   processing_time_ms?: number;
   error?: boolean;
+  status?: 'complete' | 'interrupted' | 'failed' | null;
 }
 
 export interface ConversationHistory {
@@ -121,6 +122,8 @@ export interface ConversationHistory {
   message_count: number;
   last_message_at?: string | null;
   messages: ConversationMessage[];
+  context?: Record<string, unknown>;
+  has_older_messages?: boolean;
 }
 
 export interface ConversationListResponse {
@@ -170,11 +173,12 @@ export interface ActionConfirmResponse {
   error?: string | null;
   expires_at?: string | null;
   conversation_id?: string | null;
+  warning?: string | null;
 }
 
 export type AskAIStreamEvent =
   | { type: 'start'; conversation_id: string; trace_id: string }
-  | { type: 'plan'; intent: string; source: string; tools: string[]; needs_clarification?: boolean }
+  | { type: 'plan'; intent: string; source: string; tools: string[]; needs_clarification?: string | null }
   | { type: 'tool'; tool: string; server: string; risk_class: string; success: boolean; error?: string | null }
   | { type: 'actions'; proposed_actions: ProposedAction[] }
   | { type: 'status'; stage: string }

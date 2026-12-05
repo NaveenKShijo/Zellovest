@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import uuid
+from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
@@ -114,6 +115,15 @@ class FakeStore:
     async def resolve(self, **_: Any) -> uuid.UUID:
         """Return a stable conversation id."""
         return self.conversation_id
+
+    @asynccontextmanager
+    async def turn_lock(self, **_: Any):
+        """Stand in for the per-conversation database lock."""
+        yield
+
+    async def context(self, **kwargs: Any) -> dict[str, Any]:
+        """Return the requested scope."""
+        return kwargs.get("update") or {}
 
     async def history(self, **_: Any) -> list[dict[str, str]]:
         """Return no prior turns."""
@@ -396,3 +406,191 @@ async def test_action_confirm_high_risk_mints_tenant_bound_token() -> None:
         idempotency_key=sent["idempotency_key"],
         parameters=sent,
     )
+
+@pytest.mark.asyncio
+async def test_conversation_ownership_scope_and_interrupted_turns(monkeypatch) -> None:
+    """Follow-ups use owned, complete turns and retain the selected scope."""
+    from contextlib import asynccontextmanager
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from zellovest_agentic.agent import conversation as conversation_module
+    from zellovest_shared.db.conversations import AskAiConversation, AskAiMessage
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as connection:
+        await connection.run_sync(
+            lambda sync: AskAiConversation.__table__.create(sync)
+        )
+        await connection.run_sync(lambda sync: AskAiMessage.__table__.create(sync))
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    @asynccontextmanager
+    async def session_context():
+        """Supply the isolated database to the conversation store."""
+        async with factory() as session:
+            yield session
+
+    monkeypatch.setattr(conversation_module, "async_session_context", session_context)
+    monkeypatch.setattr(conversation_module, "get_async_engine", lambda: engine)
+    store = conversation_module.ConversationStore()
+    owner, other = uuid.uuid4(), uuid.uuid4()
+    chat = await store.resolve(
+        tenant_id=TENANT, user_id=owner, conversation_id=None,
+        context={"vendor_id": "adobe"}, question="Show Adobe's renewal",
+    )
+    with pytest.raises(conversation_module.ConversationNotFound):
+        await store.resolve(
+            tenant_id=TENANT, user_id=other, conversation_id=chat,
+            context=None, question="Show it",
+        )
+    user_message = await store.append_user(
+        tenant_id=TENANT, conversation_id=chat, user_id=owner,
+        content="Show Adobe's renewal", correlation_id="first",
+    )
+    assert await store.history(tenant_id=TENANT, user_id=owner, conversation_id=chat, limit=6) == []
+    await store.append_assistant(
+        tenant_id=TENANT, conversation_id=chat, user_id=owner, content="In June",
+        correlation_id="first", payload={}, user_message_id=user_message,
+    )
+    await store.append_user(
+        tenant_id=TENANT, conversation_id=chat, user_id=owner,
+        content="What about its price?", correlation_id="interrupted",
+    )
+    assert await store.history(tenant_id=TENANT, user_id=owner, conversation_id=chat, limit=6) == [
+        {"role": "user", "content": "Show Adobe's renewal"},
+        {"role": "assistant", "content": "In June"},
+    ]
+    detail = await store.get_conversation(tenant_id=TENANT, user_id=owner, conversation_id=chat)
+    assert detail.context == {"vendor_id": "adobe"}
+    assert detail.messages[-1].status == "interrupted"
+    assert await store.context(tenant_id=TENANT, user_id=owner, conversation_id=chat) == {
+        "vendor_id": "adobe"
+    }
+    assert await store.context(
+        tenant_id=TENANT, user_id=owner, conversation_id=chat, update={"vendor_id": None}
+    ) == {"vendor_id": None}
+    with pytest.raises(conversation_module.ConversationNotFound):
+        await store.get_conversation(tenant_id=TENANT, user_id=other, conversation_id=chat)
+
+    action_args = {"title": "Review Adobe renewal", "idempotency_key": "review-key-123"}
+    await store.append_assistant(
+        tenant_id=TENANT, conversation_id=chat, user_id=owner,
+        content="I can create a review task.", correlation_id="proposal",
+        payload={"proposed_actions": [{
+            "action_id": "action-1", "tool": "create_procurement_task",
+            "server": "mcp-3-external", "risk_class": "low_risk",
+            "description": "Review the renewal", "arguments": action_args,
+            "idempotency_key": "review-key-123", "executed": False,
+        }]},
+    )
+    pool = FakePool(data={"status": "created", "workflow_id": "w-1"})
+    service = ActionService(FakeSettings(), pool)  # type: ignore[arg-type]
+    service.store = store
+    with pytest.raises(conversation_module.ConversationNotFound):
+        await service.confirm(
+            identity=IDENTITY, tool="create_procurement_task", arguments=action_args,
+            idempotency_key="review-key-123", conversation_id=chat, user_id=other,
+        )
+    with pytest.raises(conversation_module.ConversationNotFound):
+        await service.confirm(
+            identity=IDENTITY, tool="create_procurement_task",
+            arguments={**action_args, "title": "Different task"},
+            idempotency_key="review-key-123", conversation_id=chat, user_id=owner,
+        )
+    assert pool.calls == []
+    for _ in range(2):
+        result = await service.confirm(
+            identity=IDENTITY, tool="create_procurement_task", arguments=action_args,
+            idempotency_key="review-key-123", conversation_id=chat, user_id=owner,
+        )
+        assert result["success"] is True
+    assert len(pool.calls) == 1
+    detail = await store.get_conversation(tenant_id=TENANT, user_id=owner, conversation_id=chat)
+    assert detail.messages[-1].proposed_actions[0].executed is True
+
+    class CapturingPlanner:
+        """Capture the inputs to a subsequent follow-up turn."""
+
+        def plan(self, **kwargs: Any) -> Plan:
+            """Return a read plan while recording the agent's context."""
+            self.inputs = kwargs
+            return Plan(intent="renewal_review", steps=(
+                PlanStep(tool="find_renewals", arguments={"days_ahead": 90}),
+            ))
+
+    planner = CapturingPlanner()
+    agent = AskAIAgent(
+        FakeSettings(), pool, planner=planner,  # type: ignore[arg-type]
+        synthesizer=AnswerSynthesizer(FakeSettings(), enabled=False), store=store,  # type: ignore[arg-type]
+    )
+    await agent.answer(
+        question="What about its renewal?", identity=IDENTITY,
+        conversation_id=chat, user_id=owner,
+    )
+    assert planner.inputs["context"] == {"vendor_id": None}
+    assert any(item["content"] == "Show Adobe's renewal" for item in planner.inputs["history"])
+    assert not any(item["content"] == "What about its price?" for item in planner.inputs["history"])
+
+    from datetime import UTC, datetime, timedelta
+
+    async with factory() as session:
+        row = await session.get(AskAiConversation, chat)
+        assert row is not None
+        now = datetime.now(UTC)
+        for index in range(105):
+            session.add(AskAiMessage(
+                conversation_id=chat, tenant_id=TENANT, user_id=owner, role="user",
+                content=f"Later message {index}", payload={"turn_status": "complete"},
+                created_at=now + timedelta(microseconds=index),
+            ))
+        row.message_count += 105
+        await session.commit()
+    latest = await store.get_conversation(tenant_id=TENANT, user_id=owner, conversation_id=chat)
+    earlier = await store.get_conversation(
+        tenant_id=TENANT, user_id=owner, conversation_id=chat, offset=len(latest.messages)
+    )
+    assert len(latest.messages) == 100 and latest.has_older_messages
+    assert {item.message_id for item in latest.messages}.isdisjoint(
+        {item.message_id for item in earlier.messages}
+    )
+    assert any(item.content == "Show Adobe's renewal" for item in earlier.messages)
+    await service.confirm(
+        identity=IDENTITY, tool="create_procurement_task", arguments=action_args,
+        idempotency_key="review-key-123", conversation_id=chat, user_id=owner,
+    )
+    assert len(pool.calls) == 2  # The earlier confirmation and the follow-up read only.
+    await engine.dispose()
+
+
+def test_follow_up_fallback_asks_for_clarification() -> None:
+    """The fallback cannot silently run an unscoped search for a pronoun."""
+    plan = AgentPlanner(enabled=False).plan(
+        question="What about its price?",
+        context={},
+        history=[{"role": "user", "content": "Show me Adobe's contract"}],
+        registry=ToolRegistry("procurement_member"),
+    )
+    assert plan.needs_clarification
+    assert not plan.steps
+
+
+def test_planner_receives_history_for_standalone_retrieval(monkeypatch) -> None:
+    """A follow-up can resolve the prior vendor before retrieving documents."""
+    from zellovest_agentic.agent import planner as planner_module
+
+    seen: dict[str, Any] = {}
+
+    def complete(_system: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Return a standalone search and capture the supplied conversation."""
+        seen.update(payload)
+        return {"intent": "document_research", "steps": [{
+            "tool": "search_contracts", "arguments": {"query": "Adobe renewal notice period"},
+        }]}
+
+    monkeypatch.setattr(planner_module, "complete_json", complete)
+    history = [{"role": "user", "content": "Show me Adobe's contract"}]
+    plan = AgentPlanner().plan(
+        question="What is its notice period?", context={}, history=history,
+        registry=ToolRegistry("procurement_member"),
+    )
+    assert seen["recent_history"] == history
+    assert plan.steps[0].arguments["query"] == "Adobe renewal notice period"

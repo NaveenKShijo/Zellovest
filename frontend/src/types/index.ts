@@ -92,11 +92,12 @@ export interface InviteStatus {
 /**
  * Authentication state driven by the custom email/password backend
  * (POST /api/v1/auth/login|/me — HS256 JWT, PBKDF2 passwords).
- * Invite-only onboarding: accounts are created by the seed script or by
- * claiming an invite link — there is no public signup.
+ * Onboarding uses a configured email for the first account, then one-time
+ * invitation links for additional accounts; there is no public signup.
  * - login(email, password): verify credentials, persist JWT session.
  * - loginDemo(): one-click sandbox entry (no credentials), persist session.
  * - acceptInvite(token, name, password): claim an invite, persist session.
+ * - completeInitialSetup(token, name, password): create the first account.
  * - logout(): clears the local session (stateless JWT, nothing to revoke).
  */
 export interface AuthContextType {
@@ -108,6 +109,7 @@ export interface AuthContextType {
   login: (email: string, password: string) => Promise<boolean>;
   loginDemo: () => Promise<boolean>;
   acceptInvite: (token: string, name: string, password: string) => Promise<boolean>;
+  completeInitialSetup: (token: string, name: string, password: string) => Promise<boolean>;
   logout: () => Promise<void>;
   clearError: () => void;
   /** Resolve an access token, optionally forcing a refresh after a 401. */

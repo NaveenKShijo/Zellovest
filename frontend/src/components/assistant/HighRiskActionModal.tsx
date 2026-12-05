@@ -35,7 +35,7 @@ export const HighRiskActionModal: React.FC<HighRiskActionModalProps> = ({
 
   if (!isOpen || !action) return null;
 
-  const preview = previewData?.preview || action.preview;
+  const preview = previewData?.preview;
   const financialImpact = preview?.financial_impact;
 
   const handleAuthorize = async () => {
@@ -258,9 +258,16 @@ export const HighRiskActionModal: React.FC<HighRiskActionModalProps> = ({
               </div>
             ) : (
               <div style={{ fontSize: '12px', color: '#718096', fontStyle: 'italic' }}>
-                Preview details computed against current active contracts.
+                {isLoadingPreview ? 'Loading preview…' : 'Preview unavailable. Close and try again.'}
               </div>
             )}
+          </div>
+
+          <div>
+            <strong>Parameters to be executed</strong>
+            <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: '12px' }}>
+              {JSON.stringify(action.arguments, null, 2)}
+            </pre>
           </div>
 
           {/* Idempotency Key & Audit Info */}
@@ -287,7 +294,7 @@ export const HighRiskActionModal: React.FC<HighRiskActionModalProps> = ({
               htmlFor="audit-note"
               style={{ display: 'block', fontSize: '12px', fontWeight: 700, color: '#4a5568', marginBottom: '4px' }}
             >
-              Audit Confirmation Reason (Required for AP & Legal compliance)
+              Confirmation note (optional)
             </label>
             <textarea
               id="audit-note"
@@ -368,7 +375,7 @@ export const HighRiskActionModal: React.FC<HighRiskActionModalProps> = ({
 
           <button
             type="button"
-            disabled={!isAcknowledged || isExecuting}
+            disabled={!isAcknowledged || isExecuting || isLoadingPreview || !previewData}
             onClick={() => void handleAuthorize()}
             style={{
               padding: '8px 18px',

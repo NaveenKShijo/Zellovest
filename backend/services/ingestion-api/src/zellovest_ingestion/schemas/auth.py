@@ -60,6 +60,26 @@ class InviteAcceptRequest(BaseModel):
     password: str = Field(min_length=8, max_length=128)
 
 
+class InitialSetupRequest(BaseModel):
+    """Create the first account from the emailed setup link."""
+
+    token: str = Field(min_length=16, max_length=128)
+    name: str = Field(min_length=1, max_length=256)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class SetupStatusResponse(BaseModel):
+    """Whether the configured initial account can be set up."""
+
+    available: bool
+
+
+class SetupLinkResponse(BaseModel):
+    """Safe confirmation that a setup email was sent."""
+
+    message: str
+
+
 class PasswordResetRequest(BaseModel):
     """Request a password reset email."""
 

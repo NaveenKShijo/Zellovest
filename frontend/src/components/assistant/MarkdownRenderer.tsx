@@ -280,12 +280,18 @@ function renderInline(text: string): React.ReactNode {
     // 5. Links: [text](url)
     const linkMatch = remaining.match(/^\[([^\]]+)\]\(([^)]+)\)/);
     if (linkMatch) {
+      const url = linkMatch[2].trim();
+      if (!/^(https?:\/\/|\/(?!\/)|#)/i.test(url)) {
+        parts.push(<span key={`a-${keyIdx++}`}>{linkMatch[1]}</span>);
+        remaining = remaining.slice(linkMatch[0].length);
+        continue;
+      }
       parts.push(
         <a
           key={`a-${keyIdx++}`}
-          href={linkMatch[2]}
-          target={linkMatch[2].startsWith('http') ? '_blank' : undefined}
-          rel={linkMatch[2].startsWith('http') ? 'noopener noreferrer' : undefined}
+          href={url}
+          target={/^https?:/i.test(url) ? '_blank' : undefined}
+          rel={/^https?:/i.test(url) ? 'noopener noreferrer' : undefined}
           style={{
             color: 'var(--color-brand, #8a526f)',
             fontWeight: 600,

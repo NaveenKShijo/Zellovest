@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -22,6 +23,7 @@ from zellovest_agentic.agent import (
     ConversationNotFound,
     ConversationStore,
 )
+from zellovest_agentic.agent.conversation import ConversationBusy, ConversationUnavailable
 from zellovest_agentic.api.deps import (
     build_mcp_identity,
     get_current_user,
@@ -169,6 +171,10 @@ async def ask_ai(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="conversation not found",
         ) from exc
+    except ConversationBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ConversationUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Conversation history is unavailable") from exc
     except Exception as exc:  # noqa: BLE001 - request boundary
         logger.exception(
             "ask_ai_failed",
@@ -225,7 +231,11 @@ async def ask_ai_stream(
         task = asyncio.create_task(run())
         try:
             while True:
-                event = await queue.get()
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=15)
+                except TimeoutError:
+                    yield ": keep-alive\n\n"
+                    continue
                 if event is None:
                     break
                 yield sse(event)
@@ -239,6 +249,11 @@ async def ask_ai_stream(
                             "message": "conversation not found",
                         }
                     )
+                elif isinstance(exception, ConversationBusy):
+                    yield sse({"type": "error", "code": "conversation_busy", "message": str(exception)})
+                elif isinstance(exception, ConversationUnavailable):
+                    yield sse({"type": "error", "code": "conversation_unavailable",
+                               "message": "Conversation history is unavailable. Please try again."})
                 else:
                     logger.error(
                         "ask_ai_stream_failed",
@@ -265,6 +280,8 @@ async def ask_ai_stream(
         finally:
             if not task.done():
                 task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
 
     return StreamingResponse(
         generate(),
@@ -288,12 +305,15 @@ async def list_conversations(
     """List this user's Ask AI conversations."""
     tenant = _enforce_tenant(current_user, tenant_id)
     store = ConversationStore(enabled=_settings_for(request).agent_conversation_persistence)
-    conversations, total = await store.list_conversations(
-        tenant_id=tenant,
-        user_id=current_user.id,
-        page=page,
-        page_size=page_size,
-    )
+    try:
+        conversations, total = await store.list_conversations(
+            tenant_id=tenant,
+            user_id=current_user.id,
+            page=page,
+            page_size=page_size,
+        )
+    except ConversationUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Conversation history is unavailable") from exc
     return ConversationListResponse(
         conversations=conversations,
         total=total,
@@ -307,6 +327,7 @@ async def get_conversation(
     conversation_id: str,
     request: Request,
     tenant_id: str | None = Query(default=None, max_length=128),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
 ) -> ConversationHistory:
     """Return one conversation with its ordered, structured messages."""
@@ -317,12 +338,15 @@ async def get_conversation(
             tenant_id=tenant,
             user_id=current_user.id,
             conversation_id=conversation_id,
+            offset=offset,
         )
     except ConversationNotFound as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="conversation not found",
         ) from exc
+    except ConversationUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Conversation history is unavailable") from exc
 
 
 @router.post("/actions/preview", response_model=ActionPreviewResponse)
@@ -369,6 +393,8 @@ async def confirm_action(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="conversation not found",
         ) from exc
+    except ConversationUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Conversation history is unavailable") from exc
     return ActionConfirmResponse(**payload)
 
 

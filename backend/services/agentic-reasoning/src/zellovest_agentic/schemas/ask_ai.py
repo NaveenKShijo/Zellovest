@@ -17,7 +17,7 @@ class AskAIRequest(BaseModel):
     stream: bool = Field(default=True)
     # Low-risk actions explicitly requested by the user may run inline
     # (MODULES M8). High-risk actions are never executed from this flag.
-    auto_execute_actions: bool = Field(default=True)
+    auto_execute_actions: bool = Field(default=False)
 
 
 class ToolCall(BaseModel):
@@ -103,6 +103,9 @@ class ProposedAction(BaseModel):
     result: dict[str, Any] | None = None
     preview: dict[str, Any] | None = None
     error: str | None = None
+    confirmed_by: str | None = None
+    confirmed_at: datetime | None = None
+    confirmation_note: str | None = None
 
 
 class AskAIResponse(BaseModel):
@@ -138,6 +141,9 @@ class ConversationMessage(BaseModel):
     tool_calls: list[ToolCall] = Field(default_factory=list)
     sections: AnswerSections | None = None
     intent: str | None = None
+    status: str | None = None
+    confidence: float | None = None
+    processing_time_ms: int | None = None
 
 
 class ConversationHistory(BaseModel):
@@ -151,6 +157,8 @@ class ConversationHistory(BaseModel):
     message_count: int = 0
     last_message_at: datetime | None = None
     messages: list[ConversationMessage] = Field(default_factory=list)
+    context: dict[str, Any] = Field(default_factory=dict)
+    has_older_messages: bool = False
 
 
 class ConversationListResponse(BaseModel):
@@ -201,3 +209,4 @@ class ActionConfirmResponse(BaseModel):
     error: str | None = None
     expires_at: datetime | None = None
     conversation_id: UUID | None = None
+    warning: str | None = None

@@ -250,7 +250,7 @@ class PlanExecutor:
                         server=contract.server,
                         risk_class=contract.risk_class,
                         arguments=step.arguments,
-                        success=proposal.executed,
+                        success=proposal.error is None,
                         error=proposal.error,
                         purpose=step.purpose,
                     )

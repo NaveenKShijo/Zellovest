@@ -46,11 +46,6 @@ import {
   DecisionFeedRefreshResponse,
   WorkflowItem,
 } from '@/types';
-import {
-  getMockAnswer,
-  getMockActionPreview,
-  getMockActionConfirm,
-} from './askAiMockKnowledge';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE || '/api';
 
@@ -185,22 +180,15 @@ export function useApi() {
         question: string,
         vendorId?: string,
         options?: { conversationId?: string; autoExecuteActions?: boolean }
-      ): Promise<AskAIResponse> => {
-        try {
-          return await request<AskAIResponse>('/agentic/ask-ai', {
-            method: 'POST',
-            body: JSON.stringify({
-              question,
-              context: vendorId ? { vendor_id: vendorId } : undefined,
-              conversation_id: options?.conversationId,
-              stream: false,
-              auto_execute_actions: options?.autoExecuteActions ?? true,
-            }),
-          });
-        } catch {
-          return getMockAnswer(question, vendorId);
-        }
-      },
+      ): Promise<AskAIResponse> => request<AskAIResponse>('/agentic/ask-ai', {
+        method: 'POST',
+        body: JSON.stringify({
+          question,
+          context: { vendor_id: vendorId || null },
+          conversation_id: options?.conversationId,
+          auto_execute_actions: options?.autoExecuteActions ?? false,
+        }),
+      }),
 
       stream: async (
         question: string,
@@ -208,155 +196,94 @@ export function useApi() {
         onEvent?: (event: AskAIStreamEvent) => void,
         signal?: AbortSignal
       ): Promise<AskAIResponse> => {
-        try {
-          const token = await getValidAccessToken();
-          const response = await fetch(`${API_BASE}/agentic/ask-ai/stream`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Accept': 'text/event-stream',
-              ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            },
-            body: JSON.stringify({
-              question,
-              context: options?.vendorId ? { vendor_id: options.vendorId } : undefined,
-              conversation_id: options?.conversationId,
-              stream: true,
-              auto_execute_actions: options?.autoExecuteActions ?? true,
-            }),
-            signal,
-          });
+        const send = (token: string | null) => fetch(`${API_BASE}/agentic/ask-ai/stream`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            question,
+            context: { vendor_id: options?.vendorId || null },
+            conversation_id: options?.conversationId,
+            auto_execute_actions: options?.autoExecuteActions ?? false,
+          }),
+          signal,
+        });
+        const token = await getValidAccessToken();
+        let response = await send(token);
+        if (response.status === 401) {
+          const refreshed = await getValidAccessToken(true);
+          if (refreshed && refreshed !== token) response = await send(refreshed);
+        }
+        if (!response.ok) throw new Error(await parseError(response));
+        if (!response.body) throw new Error('The response stream is unavailable.');
 
-          if (!response.ok || !response.body) {
-            throw new Error(`SSE stream failed: HTTP ${response.status}`);
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let finalResponse: AskAIResponse | null = null;
+        const handleFrame = (frame: string) => {
+          const data = frame.split(/\r?\n/)
+            .filter((line) => line.startsWith('data:'))
+            .map((line) => line.slice(5).trimStart()).join('\n');
+          if (!data) return;
+          let event: AskAIStreamEvent;
+          try {
+            event = JSON.parse(data) as AskAIStreamEvent;
+          } catch {
+            throw new Error('The response stream contained an invalid event.');
           }
-
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder('utf-8');
-          let buffer = '';
-          let finalResponse: AskAIResponse | null = null;
-
+          if (event.type === 'error') throw new Error(event.message);
+          onEvent?.(event);
+          if (event.type === 'complete') finalResponse = event;
+        };
+        try {
           while (true) {
             const { done, value } = await reader.read();
+            buffer += decoder.decode(value, { stream: !done });
+            const frames = buffer.split(/\r?\n\r?\n/);
+            buffer = frames.pop() ?? '';
+            frames.forEach(handleFrame);
             if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-
-            const lines = buffer.split('\n\n');
-            buffer = lines.pop() ?? '';
-
-            for (const chunk of lines) {
-              const trimmed = chunk.trim();
-              if (!trimmed.startsWith('data:')) continue;
-              const jsonStr = trimmed.slice(5).trim();
-              if (!jsonStr) continue;
-              try {
-                const event = JSON.parse(jsonStr) as AskAIStreamEvent;
-                onEvent?.(event);
-                if (event.type === 'complete') {
-                  finalResponse = event as AskAIResponse;
-                }
-              } catch {
-                // Ignore malformed chunk
-              }
-            }
           }
-
-          if (finalResponse) return finalResponse;
-          return getMockAnswer(question, options?.vendorId);
-        } catch (err) {
-          if (signal?.aborted) throw err;
-          // Graceful simulated SSE streaming
-          const mock = getMockAnswer(question, options?.vendorId);
-          onEvent?.({ type: 'start', conversation_id: mock.conversation_id, trace_id: crypto.randomUUID() });
-          await new Promise((r) => setTimeout(r, 120));
-          onEvent?.({
-            type: 'plan',
-            intent: mock.intent || 'procurement_investigation',
-            source: mock.plan_source || 'mcp-1,mcp-2,mcp-3',
-            tools: mock.tool_calls?.map((t) => t.tool) || ['search_contracts', 'calculate_spend'],
-          });
-          for (const call of mock.tool_calls || []) {
-            await new Promise((r) => setTimeout(r, 140));
-            onEvent?.({
-              type: 'tool',
-              tool: call.tool,
-              server: call.server || 'mcp-1-procurement',
-              risk_class: call.risk_class || 'read_only',
-              success: call.success,
-            });
-          }
-          if (mock.proposed_actions?.length) {
-            onEvent?.({ type: 'actions', proposed_actions: mock.proposed_actions });
-          }
-          onEvent?.({ type: 'status', stage: 'synthesizing' });
-          await new Promise((r) => setTimeout(r, 100));
-
-          // Stream answer words
-          const words = mock.answer.split(' ');
-          for (let i = 0; i < words.length; i += 3) {
-            const chunk = words.slice(i, i + 3).join(' ') + (i + 3 < words.length ? ' ' : '');
-            onEvent?.({ type: 'token', content: chunk });
-            await new Promise((r) => setTimeout(r, 30));
-          }
-
-          if (mock.data_gaps?.length) {
-            onEvent?.({ type: 'gaps', data_gaps: mock.data_gaps });
-          }
-
-          const completeEvent = {
-            type: 'complete' as const,
-            ...mock,
-          };
-          onEvent?.(completeEvent);
-          return mock;
+          if (buffer.trim()) handleFrame(buffer);
+        } finally {
+          reader.releaseLock();
         }
+        if (!finalResponse) throw new Error('The response was interrupted before it completed.');
+        return finalResponse;
       },
 
-      listConversations: async (page = 1, pageSize = 20): Promise<ConversationListResponse> => {
-        try {
-          return await request<ConversationListResponse>(
-            `/agentic/ask-ai/conversations?page=${page}&page_size=${pageSize}`
-          );
-        } catch {
-          return { conversations: [], total: 0, page, page_size: pageSize };
-        }
-      },
+      listConversations: (page = 1, pageSize = 20): Promise<ConversationListResponse> =>
+        request<ConversationListResponse>(
+          `/agentic/ask-ai/conversations?page=${page}&page_size=${pageSize}`
+        ),
 
-      getConversation: async (conversationId: string): Promise<ConversationHistory> => {
-        return request<ConversationHistory>(`/agentic/ask-ai/conversations/${encodeURIComponent(conversationId)}`);
-      },
+      getConversation: (conversationId: string, offset = 0): Promise<ConversationHistory> =>
+        request<ConversationHistory>(
+          `/agentic/ask-ai/conversations/${encodeURIComponent(conversationId)}?offset=${offset}`
+        ),
 
-      previewAction: async (toolName: string, arguments_: Record<string, unknown>): Promise<ActionPreviewResponse> => {
-        try {
-          return await request<ActionPreviewResponse>('/agentic/ask-ai/actions/preview', {
-            method: 'POST',
-            body: JSON.stringify({ tool_name: toolName, arguments: arguments_ }),
-          });
-        } catch {
-          return getMockActionPreview(toolName, arguments_);
-        }
-      },
+      previewAction: (toolName: string, arguments_: Record<string, unknown>): Promise<ActionPreviewResponse> =>
+        request<ActionPreviewResponse>('/agentic/ask-ai/actions/preview', {
+          method: 'POST', body: JSON.stringify({ tool_name: toolName, arguments: arguments_ }),
+        }),
 
-      confirmAction: async (
+      confirmAction: (
         toolName: string,
         arguments_: Record<string, unknown>,
         options?: { idempotencyKey?: string; conversationId?: string; note?: string }
-      ): Promise<ActionConfirmResponse> => {
-        try {
-          return await request<ActionConfirmResponse>('/agentic/ask-ai/actions/confirm', {
-            method: 'POST',
-            body: JSON.stringify({
-              tool_name: toolName,
-              arguments: arguments_,
-              idempotency_key: options?.idempotencyKey,
-              conversation_id: options?.conversationId,
-              confirmation_note: options?.note,
-            }),
-          });
-        } catch {
-          return getMockActionConfirm(toolName, arguments_, options?.note);
-        }
-      },
+      ): Promise<ActionConfirmResponse> => request<ActionConfirmResponse>('/agentic/ask-ai/actions/confirm', {
+        method: 'POST',
+        body: JSON.stringify({
+          tool_name: toolName, arguments: arguments_,
+          idempotency_key: options?.idempotencyKey,
+          conversation_id: options?.conversationId,
+          confirmation_note: options?.note,
+        }),
+      }),
     },
     rag: {
       search: (params: {
