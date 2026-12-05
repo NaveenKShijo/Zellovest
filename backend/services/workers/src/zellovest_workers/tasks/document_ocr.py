@@ -40,6 +40,7 @@ from zellovest_workers.tasks.document_classify import (
     CLASSIFICATION_SNIPPET_CHARS,
     classify_upload,
 )
+from zellovest_workers.tasks.document_lifecycle import get_active_upload
 from zellovest_workers.tasks.document_extract import (
     ExtractionResult,
     extract_document,
@@ -266,6 +267,21 @@ def _persist_extraction_artifact(
                 key = uuid.UUID(upload_id)
             except ValueError:
                 return None
+            upload = get_active_upload(
+                session,
+                tenant_id=tenant_id,
+                upload_id=key,
+                lock=True,
+            )
+            if upload is None:
+                session.rollback()
+                _delete_artifact_blob(bucket, artifact_key, upload_id, tenant_id)
+                logger.info(
+                    "extraction_artifact_skip_cancelled_upload",
+                    tenant_id=tenant_id,
+                    upload_id=upload_id,
+                )
+                return None
             row = session.execute(
                 select(ExtractionArtifact).where(
                     ExtractionArtifact.upload_id == key
@@ -300,6 +316,7 @@ def _persist_extraction_artifact(
         )
         return artifact_key
     except Exception as exc:
+        _delete_artifact_blob(bucket, artifact_key, upload_id, tenant_id)
         logger.error(
             "extraction_artifact_persist_failed",
             tenant_id=tenant_id,
@@ -307,6 +324,20 @@ def _persist_extraction_artifact(
             error_class=type(exc).__name__,
         )
         return None
+
+
+def _delete_artifact_blob(bucket: str, key: str, upload_id: str, tenant_id: str) -> None:
+    """Best-effort removal of an artifact written for a cancelled upload."""
+    try:
+        GcsStorageReader().delete_object(bucket=bucket, key=key)
+    except Exception as exc:
+        logger.warning(
+            "cancelled_extraction_artifact_cleanup_failed",
+            tenant_id=tenant_id,
+            upload_id=upload_id,
+            gcs_key=key,
+            error_class=type(exc).__name__,
+        )
 
 
 @celery_app.task(
@@ -334,13 +365,18 @@ def stage_document(
     engine = get_sync_engine()
     with Session(engine) as session:
         try:
-            row = session.get(UploadRow, uuid.UUID(upload_id))
+            row = get_active_upload(
+                session,
+                tenant_id=tenant_id,
+                upload_id=upload_id,
+                lock=True,
+            )
         except ValueError:
             logger.warning("stage_document_bad_id", upload_id=upload_id)
             return {"upload_id": upload_id, "status": "failed", "error": "bad id"}
-        if row is None or row.tenant_id != tenant_id or row.gcs_key != gcs_key:
+        if row is None or row.gcs_key != gcs_key:
             logger.warning("stage_document_not_found", upload_id=upload_id)
-            return {"upload_id": upload_id, "status": "failed", "error": "not found"}
+            return {"upload_id": upload_id, "status": "skipped", "reason": "cancelled or not found"}
         if row.status != DbUploadStatus.STAGED:
             logger.info(
                 "stage_document_skip",
@@ -405,8 +441,25 @@ def process_document(
     if upload_id:
         try:
             with Session(get_sync_engine()) as session:
-                row = session.get(UploadRow, uuid.UUID(upload_id))
-                if row is not None and row.status == DbUploadStatus.FAILED:
+                row = get_active_upload(
+                    session,
+                    tenant_id=tenant_id,
+                    upload_id=upload_id,
+                )
+                if row is None:
+                    logger.info(
+                        "process_document_skip_cancelled",
+                        tenant_id=tenant_id,
+                        upload_id=upload_id,
+                    )
+                    return {
+                        "tenant_id": tenant_id,
+                        "gcs_key": gcs_key,
+                        "upload_id": upload_id,
+                        "status": "skipped",
+                        "reason": "upload was deleted or is unavailable",
+                    }
+                if row.status == DbUploadStatus.FAILED:
                     logger.info("process_document_skip_failed", upload_id=upload_id)
                     return {
                         "tenant_id": tenant_id,
@@ -416,7 +469,13 @@ def process_document(
                         "reason": "upload already marked failed",
                     }
         except Exception as exc:
-            logger.warning("process_document_status_check_failed", upload_id=upload_id, error=str(exc))
+            logger.exception(
+                "process_document_status_check_failed",
+                tenant_id=tenant_id,
+                upload_id=upload_id,
+                error_class=type(exc).__name__,
+            )
+            raise
 
     bucket = _get_bucket()
     data = _download_blob(bucket, gcs_key)
@@ -433,6 +492,21 @@ def process_document(
             "error": "blob absent",
         }
 
+    if upload_id:
+        with Session(get_sync_engine()) as session:
+            if get_active_upload(session, tenant_id=tenant_id, upload_id=upload_id) is None:
+                logger.info(
+                    "process_document_skip_cancelled",
+                    tenant_id=tenant_id,
+                    upload_id=upload_id,
+                )
+                return {
+                    "tenant_id": tenant_id,
+                    "upload_id": upload_id,
+                    "status": "skipped",
+                    "reason": "deleted during download",
+                }
+
     filename = gcs_key.rsplit("/", 1)[-1]
 
     # Phase 1: content-based triage on the downloaded bytes.
@@ -447,6 +521,21 @@ def process_document(
         file_type=file_type,
         route=route,
     )
+
+    if upload_id:
+        with Session(get_sync_engine()) as session:
+            if get_active_upload(session, tenant_id=tenant_id, upload_id=upload_id) is None:
+                logger.info(
+                    "process_document_skip_cancelled",
+                    tenant_id=tenant_id,
+                    upload_id=upload_id,
+                )
+                return {
+                    "tenant_id": tenant_id,
+                    "upload_id": upload_id,
+                    "status": "skipped",
+                    "reason": "deleted during extraction",
+                }
 
     if extraction_result.error:
         _mark_upload(upload_id, DbUploadStatus.FAILED, extraction_result.error)
@@ -473,6 +562,21 @@ def process_document(
     doc_type, classification_confidence = classify_document(
         text, hint=document_type_hint, filename=filename
     )
+
+    if upload_id:
+        with Session(get_sync_engine()) as session:
+            if get_active_upload(session, tenant_id=tenant_id, upload_id=upload_id) is None:
+                logger.info(
+                    "process_document_skip_cancelled",
+                    tenant_id=tenant_id,
+                    upload_id=upload_id,
+                )
+                return {
+                    "tenant_id": tenant_id,
+                    "upload_id": upload_id,
+                    "status": "skipped",
+                    "reason": "deleted during classification",
+                }
 
     # Phase 4: merge triage + extraction provenance (PRD §8 auditable trail).
     provenance = _build_provenance(
@@ -618,10 +722,17 @@ def _mark_upload(upload_id: str | None, status: DbUploadStatus, error: str | Non
         engine = get_sync_engine()
         with Session(engine) as session:
             try:
-                row = session.get(UploadRow, uuid.UUID(upload_id))
+                row = session.execute(
+                    select(UploadRow)
+                    .where(UploadRow.id == uuid.UUID(upload_id))
+                    .with_for_update()
+                ).scalar_one_or_none()
             except ValueError:
                 return
             if row is None:
+                return
+            if row.deletion_requested_at is not None:
+                logger.info("upload_mark_skip_deleted", upload_id=upload_id)
                 return
             # Prevent overwriting COMPLETED status with FAILED
             if row.status == DbUploadStatus.COMPLETED and status == DbUploadStatus.FAILED:

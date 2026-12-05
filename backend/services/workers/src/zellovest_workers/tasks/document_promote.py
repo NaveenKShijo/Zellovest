@@ -28,6 +28,7 @@ from zellovest_shared.db.models import Upload as UploadRow, UploadStatus as DbUp
 from zellovest_shared.db.session import get_sync_engine
 from zellovest_shared.logging_conf import get_logger
 from zellovest_workers.celery_app import QUEUE_DOCUMENTS, celery_app
+from zellovest_workers.tasks.document_lifecycle import get_active_upload
 
 logger = get_logger(__name__)
 
@@ -106,10 +107,19 @@ def promote_document(
             logger.warning("document_promote_bad_id", upload_id=upload_id)
             return {"upload_id": upload_id, "status": "failed", "error": "bad id"}
 
-        upload = session.get(UploadRow, key)
-        if upload is None or upload.tenant_id != tenant_id:
+        upload = get_active_upload(
+            session,
+            tenant_id=tenant_id,
+            upload_id=key,
+            lock=True,
+        )
+        if upload is None:
             logger.warning("document_promote_not_found", upload_id=upload_id)
-            return {"upload_id": upload_id, "status": "failed", "error": "not found"}
+            return {
+                "upload_id": upload_id,
+                "status": "skipped",
+                "reason": "upload was deleted or not found",
+            }
 
         if upload.status == DbUploadStatus.FAILED:
             logger.info("document_promote_skip_failed", tenant_id=tenant_id, upload_id=upload_id)

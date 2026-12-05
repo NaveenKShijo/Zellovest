@@ -62,6 +62,11 @@ def make_celery(broker_url: str = "redis://localhost:6379/0") -> Celery:
                 "schedule": 900.0,
                 "options": {"queue": QUEUE_INGESTION},
             },
+            "purge-cancelled-document-uploads": {
+                "task": "zellovest.workers.tasks.maintenance.purge_cancelled_uploads",
+                "schedule": 300.0,
+                "options": {"queue": QUEUE_INGESTION},
+            },
             "scheduled-integrations-sync": {
                 "task": "zellovest.workers.tasks.ingestion.scheduled_integrations_sync",
                 "schedule": 3600.0,

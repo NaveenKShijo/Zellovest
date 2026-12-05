@@ -290,8 +290,8 @@ export function DocumentExplorer() {
         setDeletingId(target.id);
         setOptimisticDeletedIds((prev) => new Set(prev).add(target.id));
         notify.success(
-            'Document deleted',
-            `${target.filename} and every record derived from it are being removed.`
+            target.status === 'processing' ? 'Processing cancelled' : 'Document deleted',
+            `${target.filename} and its source file, extracted data, and search vectors are being removed.`
         );
 
         try {
@@ -592,7 +592,7 @@ export function DocumentExplorer() {
                         </p>
                         {deleteTarget.status === 'processing' && (
                             <p
-                                role="alert"
+                                role="status"
                                 style={{
                                     margin: '12px 0 0',
                                     fontSize: '12.5px',
@@ -600,8 +600,8 @@ export function DocumentExplorer() {
                                     color: 'var(--color-danger)',
                                 }}
                             >
-                                This upload is still processing and cannot be deleted until the
-                                pipeline finishes.
+                                Deleting now cancels the remaining pipeline steps and removes any
+                                data already extracted from this file.
                             </p>
                         )}
                         <div
@@ -633,7 +633,7 @@ export function DocumentExplorer() {
                             <button
                                 type="button"
                                 autoFocus
-                                disabled={Boolean(deletingId) || deleteTarget.status === 'processing'}
+                                disabled={Boolean(deletingId)}
                                 onClick={handleDeleteConfirm}
                                 style={{
                                     padding: '8px 14px',
@@ -644,14 +644,18 @@ export function DocumentExplorer() {
                                     fontSize: '12.5px',
                                     fontWeight: 700,
                                     cursor:
-                                        deletingId || deleteTarget.status === 'processing'
+                                        deletingId
                                             ? 'default'
                                             : 'pointer',
                                     opacity:
-                                        deletingId || deleteTarget.status === 'processing' ? 0.6 : 1,
+                                        deletingId ? 0.6 : 1,
                                 }}
                             >
-                                {deletingId ? 'Deleting…' : 'Delete document'}
+                                {deletingId
+                                    ? 'Deleting…'
+                                    : deleteTarget.status === 'processing'
+                                      ? 'Cancel and delete'
+                                      : 'Delete document'}
                             </button>
                         </div>
                     </div>

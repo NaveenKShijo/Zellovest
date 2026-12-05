@@ -27,13 +27,13 @@ from sqlalchemy.orm import Session
 
 from zellovest_shared.db.models import (
     Document as DocumentRow,
-    Upload as UploadRow,
     UploadStatus as DbUploadStatus,
 )
 from zellovest_shared.db.session import get_sync_engine
 from zellovest_shared.logging_conf import get_logger
 from zellovest_shared.workers.gcs_client import GcsStorageReader
 from zellovest_workers.celery_app import QUEUE_DOCUMENTS, celery_app
+from zellovest_workers.tasks.document_lifecycle import get_active_upload
 
 logger = get_logger(__name__)
 
@@ -366,8 +366,20 @@ def extract_structured(
             return {"document_id": document_id, "status": "failed", "error": "not found"}
 
         if doc.upload_id is not None:
-            upload = session.get(UploadRow, doc.upload_id)
-            if upload is not None and upload.status == DbUploadStatus.FAILED:
+            upload = get_active_upload(
+                session,
+                tenant_id=tenant_id,
+                upload_id=doc.upload_id,
+            )
+            if upload is None:
+                logger.info("structured_extract_skip_deleted", upload_id=str(doc.upload_id))
+                return {
+                    "tenant_id": tenant_id,
+                    "document_id": document_id,
+                    "status": "skipped",
+                    "reason": "upload was deleted",
+                }
+            if upload.status == DbUploadStatus.FAILED:
                 logger.info("structured_extract_skip_failed", upload_id=str(doc.upload_id))
                 return {
                     "tenant_id": tenant_id,
@@ -394,6 +406,28 @@ def extract_structured(
                 tenant_id=tenant_id,
                 document_id=document_id,
             )
+            if doc.upload_id is not None:
+                upload = get_active_upload(
+                    session,
+                    tenant_id=tenant_id,
+                    upload_id=doc.upload_id,
+                    lock=True,
+                )
+                if upload is None:
+                    return {
+                        "tenant_id": tenant_id,
+                        "document_id": document_id,
+                        "status": "skipped",
+                        "reason": "upload was deleted",
+                    }
+            doc = session.get(DocumentRow, doc_key, populate_existing=True)
+            if doc is None:
+                return {
+                    "tenant_id": tenant_id,
+                    "document_id": document_id,
+                    "status": "skipped",
+                    "reason": "document was deleted",
+                }
             doc.status = "review_needed"
             session.commit()
             return {
@@ -415,6 +449,28 @@ def extract_structured(
                 error_class="StructuredExtractError",
                 error=str(exc),
             )
+            if doc.upload_id is not None:
+                upload = get_active_upload(
+                    session,
+                    tenant_id=tenant_id,
+                    upload_id=doc.upload_id,
+                    lock=True,
+                )
+                if upload is None:
+                    return {
+                        "tenant_id": tenant_id,
+                        "document_id": document_id,
+                        "status": "skipped",
+                        "reason": "upload was deleted",
+                    }
+            doc = session.get(DocumentRow, doc_key, populate_existing=True)
+            if doc is None:
+                return {
+                    "tenant_id": tenant_id,
+                    "document_id": document_id,
+                    "status": "skipped",
+                    "reason": "document was deleted",
+                }
             doc.status = "review_needed"
             session.commit()
             return {
@@ -432,6 +488,19 @@ def extract_structured(
             vendor_name=data.get("vendor_name"),
             line_items=len(data.get("line_items", [])),
         )
+        if doc.upload_id is not None:
+            active_upload = get_active_upload(
+                session,
+                tenant_id=tenant_id,
+                upload_id=doc.upload_id,
+            )
+            if active_upload is None:
+                return {
+                    "tenant_id": tenant_id,
+                    "document_id": document_id,
+                    "status": "skipped",
+                    "reason": "upload was deleted during extraction",
+                }
         # Chain Stage 4–7: verify → escalation gate → vendor resolution → upsert.
         from zellovest_workers.tasks.document_verify import verify_and_upsert
 

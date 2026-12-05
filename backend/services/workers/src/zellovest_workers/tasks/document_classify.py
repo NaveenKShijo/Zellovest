@@ -41,6 +41,7 @@ from zellovest_shared.db.models import (
 from zellovest_shared.db.session import get_sync_engine
 from zellovest_shared.logging_conf import get_logger
 from zellovest_workers.celery_app import QUEUE_DOCUMENTS, celery_app
+from zellovest_workers.tasks.document_lifecycle import get_active_upload
 
 logger = get_logger(__name__)
 
@@ -366,17 +367,20 @@ def _load_inputs(upload_id: str) -> tuple[UploadRow | None, ExtractionArtifact |
 
 
 def _apply_classification(
+    tenant_id: str,
     upload_id: str,
     result: ClassificationResult,
     provenance: dict[str, Any],
     fallback_filename: str,
-) -> None:
+) -> bool:
     """Persist the Stage-2 decision (never fails the task).
 
     Updates ``uploads`` (document_type/_confidence/classification_method)
     and appends the decision to the artifact row's ``classification`` JSON.
+    Returns True only when the active lease and artifact update commit.
 
     Args:
+        tenant_id: Owning tenant used to scope the lease lock.
         upload_id: Upload row id string.
         result: Classification outcome.
         provenance: PRD §8 provenance entry for the decision.
@@ -388,12 +392,19 @@ def _apply_classification(
             try:
                 key = uuid.UUID(upload_id)
             except ValueError:
-                return
-            upload = session.get(UploadRow, key)
-            if upload is not None:
-                upload.document_type = result.doc_type
-                upload.document_type_confidence = result.confidence
-                upload.classification_method = result.method
+                return False
+            upload = get_active_upload(
+                session,
+                tenant_id=tenant_id,
+                upload_id=key,
+                lock=True,
+            )
+            if upload is None:
+                logger.info("document_classification_skip_cancelled", upload_id=upload_id)
+                return False
+            upload.document_type = result.doc_type
+            upload.document_type_confidence = result.confidence
+            upload.classification_method = result.method
             artifact = session.execute(
                 select(ExtractionArtifact).where(
                     ExtractionArtifact.upload_id == key
@@ -422,12 +433,14 @@ def _apply_classification(
                     "history": history[-9:],
                 }
             session.commit()
+            return True
     except Exception as exc:
         logger.warning(
             "document_classification_apply_failed",
             upload_id=upload_id,
             error_class=type(exc).__name__,
         )
+        return False
 
 
 @celery_app.task(
@@ -477,7 +490,7 @@ def classify_upload(
             "error": "upload row not found",
         }
 
-    if upload.status == DbUploadStatus.FAILED:
+    if upload.deletion_requested_at is not None or upload.status == DbUploadStatus.FAILED:
         logger.info(
             "document_classification_skip_failed",
             tenant_id=tenant_id,
@@ -510,7 +523,15 @@ def classify_upload(
         hint,
     )
     provenance = _build_provenance(result, effective_filename)
-    _apply_classification(upload_id, result, provenance, effective_filename)
+    if not _apply_classification(
+        tenant_id, upload_id, result, provenance, effective_filename
+    ):
+        return {
+            "tenant_id": tenant_id,
+            "upload_id": upload_id,
+            "status": "skipped",
+            "reason": "upload was deleted during classification",
+        }
 
     # Every completed upload gets a document row and Qdrant entry, even when
     # it has no structured extraction schema.

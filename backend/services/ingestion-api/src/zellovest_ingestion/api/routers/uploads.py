@@ -80,6 +80,7 @@ async def init_upload(
     session: AsyncSession = Depends(get_db_session),
     signer: GcsSigner = Depends(get_gcs_signer_dep),  # FakeGcsSigner in tests
 ) -> UploadInitResponse:
+    """Create a tenant-scoped lease and signed URL for a new file upload."""
     # 503 — bucket missing (startup fail-fast covers real deploys)
     if not settings.gcs_raw_bucket:
         raise HTTPException(
@@ -242,8 +243,14 @@ async def complete_upload(
         HTTPException: 404 unknown lease, 410 expired lease, 422 bytes
             missing/mismatched, 409 already beyond staged, 503 no bucket.
     """
-    row = await session.get(UploadRow, upload_id)
-    if row is None or row.tenant_id != DEFAULT_TENANT_ID:
+    row = (
+        await session.execute(
+            select(UploadRow)
+            .where(UploadRow.id == upload_id, UploadRow.tenant_id == DEFAULT_TENANT_ID)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if row is None or row.deletion_requested_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="upload not found")
     if row.status == DbUploadStatus.STAGED:
         logger.info("upload_complete_idempotent", upload_id=str(upload_id))
@@ -291,7 +298,6 @@ async def complete_upload(
             detail=f"content-type mismatch: expected {row.mime_type}, found {info.content_type}",
         )
     row.status = DbUploadStatus.STAGED
-    row.expires_at = None
     await session.commit()
     task_id = _enqueue_stage_document(
         settings=settings,
@@ -346,6 +352,7 @@ async def list_uploads(
         .where(
             UploadRow.tenant_id == DEFAULT_TENANT_ID,
             UploadRow.status == DbUploadStatus.PENDING,
+            UploadRow.deletion_requested_at.is_(None),
             UploadRow.expires_at < now,
         )
         .values(
@@ -356,7 +363,10 @@ async def list_uploads(
     )
     await session.commit()
 
-    filters = [UploadRow.tenant_id == DEFAULT_TENANT_ID]
+    filters = [
+        UploadRow.tenant_id == DEFAULT_TENANT_ID,
+        UploadRow.deletion_requested_at.is_(None),
+    ]
     if status is not None:
         filters.append(UploadRow.status == DbUploadStatus(status.value))
     stmt = (
@@ -398,7 +408,7 @@ async def get_upload(
     """
     del user
     row = await session.get(UploadRow, upload_id)
-    if row is None or row.tenant_id != DEFAULT_TENANT_ID:
+    if row is None or row.tenant_id != DEFAULT_TENANT_ID or row.deletion_requested_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="upload not found")
     now = datetime.now(UTC)
     if row.status == DbUploadStatus.PENDING and row.expires_at is not None:
@@ -435,7 +445,7 @@ async def delete_upload(
         HTTPException: 404 unknown lease, 409 non-pending lease.
     """
     row = await session.get(UploadRow, upload_id)
-    if row is None or row.tenant_id != DEFAULT_TENANT_ID:
+    if row is None or row.tenant_id != DEFAULT_TENANT_ID or row.deletion_requested_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="upload not found")
     if row.status not in (DbUploadStatus.PENDING, DbUploadStatus.FAILED):
         raise HTTPException(

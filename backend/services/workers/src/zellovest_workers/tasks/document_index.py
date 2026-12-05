@@ -8,14 +8,15 @@ import uuid
 from typing import Any
 
 from celery import Task
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from zellovest_shared.db.models import Document as DocumentRow
-from zellovest_shared.db.models import Upload as UploadRow
 from zellovest_shared.db.models import UploadStatus as DbUploadStatus
 from zellovest_shared.db.session import get_sync_engine
 from zellovest_shared.logging_conf import get_logger
 from zellovest_shared.rag import VoyageRateLimitError, index_document
 from zellovest_shared.workers.gcs_client import GcsStorageReader
+from zellovest_workers.tasks.document_lifecycle import get_active_upload
 
 from zellovest_workers.celery_app import QUEUE_DOCUMENTS, celery_app
 
@@ -77,12 +78,16 @@ class _DocumentIndexTask(Task):
                     or document.upload_id is None
                 ):
                     return
-                upload = session.get(UploadRow, document.upload_id)
-                if upload is not None and upload.tenant_id == tenant_id:
-                    if upload.status != DbUploadStatus.COMPLETED:
-                        upload.status = DbUploadStatus.FAILED
-                        upload.error = f"RAG indexing failed ({type(exc).__name__})"
-                        session.commit()
+                upload = get_active_upload(
+                    session,
+                    tenant_id=tenant_id,
+                    upload_id=document.upload_id,
+                    lock=True,
+                )
+                if upload is not None and upload.status != DbUploadStatus.COMPLETED:
+                    upload.status = DbUploadStatus.FAILED
+                    upload.error = f"RAG indexing failed ({type(exc).__name__})"
+                    session.commit()
         except Exception as status_error:
             logger.error(
                 "rag_index_failure_status_update_failed",
@@ -119,6 +124,9 @@ def index_document_task(
     except ValueError as exc:
         raise ValueError("document_id must be a UUID") from exc
 
+    from zellovest_shared.db.core import Vendor
+    from zellovest_shared.db.models import ExtractionArtifact
+
     with Session(get_sync_engine()) as session:
         document = session.get(DocumentRow, doc_uuid)
         if document is None or document.tenant_id != tenant_id:
@@ -134,39 +142,29 @@ def index_document_task(
         doc_type = str(getattr(document.document_type, "value", document.document_type))
         if upload_id is None:
             return {"status": "skipped", "reason": "document has no extraction artifact"}
-        upload_check = session.get(UploadRow, upload_id)
+        upload_check = get_active_upload(
+            session, tenant_id=tenant_id, upload_id=upload_id
+        )
+        if upload_check is None:
+            logger.info("rag_index_skip_deleted", tenant_id=tenant_id, upload_id=str(upload_id))
+            return {"status": "skipped", "reason": "upload was deleted"}
         if (upload_check is not None and upload_check.status == DbUploadStatus.FAILED
                 and not _can_retry_index_failure(upload_check, retry_failed)):
             logger.info("rag_index_skip_failed", upload_id=str(upload_id))
             return {"status": "skipped", "reason": "upload already marked failed"}
-        # Lock the same row that deletion and concurrent document updates modify.
-        # Hold the transaction until Qdrant publication finishes; otherwise a
-        # late worker could resurrect a document deleted during embedding.
-        document = session.get(DocumentRow, doc_uuid, with_for_update=True, populate_existing=True)
-        if document is None or document.tenant_id != tenant_id:
-            return {"status": "skipped", "reason": "document not found"}
-        upload_id = document.upload_id
-        if upload_id is None:
-            return {"status": "skipped", "reason": "document has no extraction artifact"}
-        upload_check = session.get(UploadRow, upload_id, populate_existing=True)
-        if (upload_check is not None and upload_check.status == DbUploadStatus.FAILED
-                and not _can_retry_index_failure(upload_check, retry_failed)):
-            return {"status": "skipped", "reason": "upload already marked failed"}
-        vendor_id = str(document.vendor_id) if document.vendor_id else None
-        filename = document.filename
-        doc_type = str(getattr(document.document_type, "value", document.document_type))
-        from zellovest_shared.db.core import Vendor
-        from zellovest_shared.db.models import ExtractionArtifact
-
-        artifact_row = session.query(ExtractionArtifact).filter_by(
-            tenant_id=tenant_id, upload_id=upload_id
-        ).with_for_update().one_or_none()
+        artifact_row = session.execute(
+            select(ExtractionArtifact).where(
+                ExtractionArtifact.tenant_id == tenant_id,
+                ExtractionArtifact.upload_id == upload_id,
+            )
+        ).scalar_one_or_none()
         artifact_key = artifact_row.artifact_gcs_key if artifact_row else None
         if not artifact_key:
             raise RuntimeError("document extraction artifact is not available")
         vendor = session.get(Vendor, document.vendor_id) if document.vendor_id else None
         vendor_name = vendor.name if vendor is not None and vendor.tenant_id == tenant_id else None
         source_version = document_source_version(document, artifact_row, vendor_name)
+        created_at = document.created_at
         from zellovest_shared.config import get_settings
 
         settings = get_settings()
@@ -176,25 +174,55 @@ def index_document_task(
         if not payload_bytes:
             raise RuntimeError("extraction artifact could not be read from object storage")
         artifact = json.loads(payload_bytes.decode("utf-8"))
-        try:
-            count = index_document(
-                tenant_id=tenant_id, document_id=document_id, vendor_id=vendor_id,
-                vendor_name=vendor_name, document_type=doc_type, filename=filename,
-                created_at=document.created_at, source_version=source_version,
-                artifact=artifact, collection=collection,
-            )
-        except VoyageRateLimitError as exc:
-            raise self.retry(exc=exc, countdown=exc.retry_after_seconds) from exc
-        if (
+    try:
+        count = index_document(
+            tenant_id=tenant_id,
+            document_id=document_id,
+            vendor_id=vendor_id,
+            vendor_name=vendor_name,
+            document_type=doc_type,
+            filename=filename,
+            created_at=created_at,
+            source_version=source_version,
+            artifact=artifact,
+            collection=collection,
+        )
+    except VoyageRateLimitError as exc:
+        raise self.retry(exc=exc, countdown=exc.retry_after_seconds) from exc
+
+    deleted_during_index = False
+    with Session(get_sync_engine()) as session:
+        upload_check = get_active_upload(
+            session,
+            tenant_id=tenant_id,
+            upload_id=upload_id,
+            lock=True,
+        )
+        document = session.get(DocumentRow, doc_uuid)
+        if upload_check is None or document is None or document.tenant_id != tenant_id:
+            deleted_during_index = True
+            session.rollback()
+        elif (
             collection is None
-            and upload_check is not None
-            and upload_check.tenant_id == tenant_id
             and (upload_check.status != DbUploadStatus.FAILED
                  or _can_retry_index_failure(upload_check, retry_failed))
         ):
             upload_check.status = DbUploadStatus.COMPLETED
             upload_check.error = None
-        session.commit()
+            session.commit()
+        else:
+            session.commit()
+
+    if deleted_during_index:
+        from zellovest_shared.rag import delete_document_points
+
+        delete_document_points(tenant_id=tenant_id, document_id=document_id)
+        logger.info(
+            "rag_index_output_removed_after_deletion",
+            tenant_id=tenant_id,
+            document_id=document_id,
+        )
+        return {"status": "skipped", "reason": "document was deleted during indexing"}
     logger.info(
         "rag_index_task_completed",
         tenant_id=tenant_id,

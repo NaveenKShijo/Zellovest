@@ -28,6 +28,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from sqlalchemy import and_, delete, func, not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from zellovest_ingestion.api.deps import (
     get_app_settings,
@@ -56,7 +57,7 @@ from zellovest_ingestion.schemas.documents import (
 )
 from zellovest_ingestion.schemas.uploads import DEFAULT_TENANT_ID
 from zellovest_shared.db.core import Vendor
-from zellovest_shared.db.intelligence import ReconciliationException
+from zellovest_shared.db.intelligence import DecisionPacket, ReconciliationException
 from zellovest_shared.db.models import (
     Contract as ContractRow,
     ContractChangeType,
@@ -74,6 +75,7 @@ from zellovest_shared.db.models import (
 )
 from zellovest_shared.db.models import Upload as UploadRow
 from zellovest_shared.db.models import UploadStatus as DbUploadStatus
+from zellovest_shared.db.session import get_sync_engine
 from zellovest_shared.contract_versioning import (
     AmbiguousContractLineError,
     match_contract_line,
@@ -85,6 +87,7 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 _ANALYTICS_QUEUE = "analytics_tasks"
+_DELETE_TOMBSTONE_GRACE = timedelta(hours=24)
 _CONTRACT_PRODUCT_SYNC_TASK = (
     "zellovest.workers.tasks.maverick_spend.sync_contract_products_to_qdrant"
 )
@@ -920,6 +923,7 @@ async def list_documents(
     filters = [
         UploadRow.tenant_id == DEFAULT_TENANT_ID,
         UploadRow.status != DbUploadStatus.PENDING,
+        UploadRow.deletion_requested_at.is_(None),
     ]
     artifact_conf = func.coalesce(
         ExtractionArtifact.extraction_confidence, -1.0
@@ -1017,7 +1021,30 @@ async def _load_lease(
         HTTPException: 404 when the lease does not exist (tenant-scoped).
     """
     row = await session.get(UploadRow, document_id)
-    if row is None or row.tenant_id != DEFAULT_TENANT_ID or row.status == DbUploadStatus.PENDING:
+    if (
+        row is None
+        or row.tenant_id != DEFAULT_TENANT_ID
+        or row.status == DbUploadStatus.PENDING
+        or row.deletion_requested_at is not None
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="document not found")
+    return row
+
+
+async def _lock_live_lease(document_id: uuid.UUID, session: AsyncSession) -> UploadRow:
+    """Lock a non-deleting lease before a reviewer commits extracted data."""
+    row = (
+        await session.execute(
+            select(UploadRow)
+            .where(
+                UploadRow.id == document_id,
+                UploadRow.tenant_id == DEFAULT_TENANT_ID,
+                UploadRow.deletion_requested_at.is_(None),
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="document not found")
     return row
 
@@ -1052,6 +1079,7 @@ async def _delete_document_cascade(
     *,
     lease: UploadRow,
     artifact: ExtractionArtifact | None,
+    preserve_upload_row: bool = False,
 ) -> tuple[list[uuid.UUID], set[str]]:
     """Remove a document and every ledger record derived from it.
 
@@ -1072,13 +1100,16 @@ async def _delete_document_cascade(
         session: Active async database session for the request transaction.
         lease: Tenant-scoped upload lease being deleted.
         artifact: Matching extraction artifact, when one exists.
+        preserve_upload_row: Keep the lease as a hidden cancellation marker
+            until remote cleanup and in-flight signed URLs have expired.
 
     Returns:
-        Structured document ids (for vector cleanup) and every GCS object key
-        that belonged to the document (for best-effort blob cleanup).
+        Structured document ids and GCS object keys. When preserving the lease,
+        the helper also records whether contract-product vectors need refresh.
     """
     tenant_id = lease.tenant_id
     gcs_keys = {lease.gcs_key} if lease.gcs_key else set()
+    gcs_keys.add(f"artifacts/{tenant_id}/{lease.id}/extraction.json")
     if artifact is not None:
         gcs_keys.update(
             key
@@ -1104,12 +1135,13 @@ async def _delete_document_cascade(
                 ExtractionArtifact.upload_id == lease.id,
             )
         )
-        await session.execute(
-            delete(UploadRow).where(
-                UploadRow.tenant_id == tenant_id,
-                UploadRow.id == lease.id,
+        if not preserve_upload_row:
+            await session.execute(
+                delete(UploadRow).where(
+                    UploadRow.tenant_id == tenant_id,
+                    UploadRow.id == lease.id,
+                )
             )
-        )
         return structured_ids, gcs_keys
 
     document_ids = set(structured_ids)
@@ -1371,10 +1403,29 @@ async def _delete_document_cascade(
         )
     )
     if exception_clauses:
+        exception_ids = select(ReconciliationException.id).where(
+            ReconciliationException.tenant_id == tenant_id,
+            or_(*exception_clauses),
+        )
+        await session.execute(
+            delete(DecisionPacket).where(
+                DecisionPacket.tenant_id == tenant_id,
+                DecisionPacket.entity_type == "reconciliation_exception",
+                DecisionPacket.entity_id.in_(exception_ids),
+            )
+        )
         await session.execute(
             delete(ReconciliationException).where(
                 ReconciliationException.tenant_id == tenant_id,
                 or_(*exception_clauses),
+            )
+        )
+    if contract_ids:
+        await session.execute(
+            delete(DecisionPacket).where(
+                DecisionPacket.tenant_id == tenant_id,
+                DecisionPacket.entity_type == "contract",
+                DecisionPacket.entity_id.in_(contract_ids),
             )
         )
     await session.execute(
@@ -1442,13 +1493,22 @@ async def _delete_document_cascade(
             ExtractionArtifact.upload_id == lease.id,
         )
     )
-    await session.execute(
-        delete(UploadRow).where(
-            UploadRow.tenant_id == tenant_id,
-            UploadRow.id == lease.id,
+    if not preserve_upload_row:
+        await session.execute(
+            delete(UploadRow).where(
+                UploadRow.tenant_id == tenant_id,
+                UploadRow.id == lease.id,
+            )
         )
-    )
 
+    contract_products_changed = bool(
+        deleted_version_ids
+        or contract_ids_to_delete
+        or term_line_ids
+        or line_ids_to_delete
+    )
+    if preserve_upload_row:
+        lease.deletion_refresh_contract_products = contract_products_changed
     return structured_ids, gcs_keys
 
 
@@ -1645,15 +1705,22 @@ def _run_local_cleanup(
     upload_id: str,
     gcs_keys: list[str],
     structured_ids: list[str],
+    refresh_contract_products: bool = False,
     bucket: str | None = None,
     reader: Any = None,
 ) -> None:
-    """Fallback in-process cleanup helper when Celery is not available."""
+    """Fallback cleanup helper when Celery is not available.
+
+    The cancellation tombstone is retained if remote cleanup fails or a signed
+    upload URL is still valid, allowing the periodic worker to retry safely.
+    """
+    cleanup_failed = False
     if bucket and reader:
         for key in sorted(gcs_keys):
             try:
                 reader.delete_object(bucket=bucket, key=key)
             except Exception as exc:
+                cleanup_failed = True
                 logger.warning(
                     "document_delete_blob_cleanup_failed",
                     tenant_id=tenant_id,
@@ -1661,6 +1728,14 @@ def _run_local_cleanup(
                     gcs_key=key,
                     error_class=type(exc).__name__,
                 )
+    elif gcs_keys:
+        cleanup_failed = True
+        logger.error(
+            "document_delete_blob_cleanup_unconfigured",
+            tenant_id=tenant_id,
+            upload_id=str(upload_id),
+            gcs_keys_count=len(gcs_keys),
+        )
     if structured_ids:
         try:
             from zellovest_shared.rag import delete_document_points
@@ -1672,6 +1747,7 @@ def _run_local_cleanup(
                         document_id=str(structured_id),
                     )
                 except Exception as exc:
+                    cleanup_failed = True
                     logger.warning(
                         "document_delete_vector_cleanup_failed",
                         tenant_id=tenant_id,
@@ -1679,8 +1755,61 @@ def _run_local_cleanup(
                         structured_document_id=str(structured_id),
                         error_class=type(exc).__name__,
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            cleanup_failed = True
+            logger.warning(
+                "document_delete_vector_cleanup_unavailable",
+                tenant_id=tenant_id,
+                upload_id=str(upload_id),
+                error_class=type(exc).__name__,
+            )
+    if refresh_contract_products:
+        try:
+            from zellovest_shared.maverick.catalog_matcher import (
+                sync_active_contract_products,
+            )
+
+            with Session(get_sync_engine()) as session:
+                sync_active_contract_products(session, tenant_id)
+        except Exception as exc:
+            cleanup_failed = True
+            logger.warning(
+                "document_delete_contract_product_refresh_failed",
+                tenant_id=tenant_id,
+                upload_id=str(upload_id),
+                error_class=type(exc).__name__,
+            )
+    if not cleanup_failed:
+        try:
+            with Session(get_sync_engine()) as session:
+                lease = session.execute(
+                    select(UploadRow)
+                    .where(
+                        UploadRow.id == uuid.UUID(str(upload_id)),
+                        UploadRow.tenant_id == tenant_id,
+                    )
+                    .with_for_update()
+                ).scalar_one_or_none()
+                if lease is not None and lease.deletion_requested_at is not None:
+                    expiry = lease.expires_at
+                    if expiry is not None and expiry.tzinfo is None:
+                        expiry = expiry.replace(tzinfo=UTC)
+                    deletion_at = lease.deletion_requested_at
+                    if deletion_at.tzinfo is None:
+                        deletion_at = deletion_at.replace(tzinfo=UTC)
+                    deletion_ready_at = deletion_at + _DELETE_TOMBSTONE_GRACE
+                    if expiry is not None:
+                        deletion_ready_at = max(deletion_ready_at, expiry)
+                    if deletion_ready_at <= datetime.now(UTC):
+                        session.delete(lease)
+                        session.commit()
+        except Exception as exc:
+            logger.warning(
+                "document_delete_tombstone_finalize_failed",
+                tenant_id=tenant_id,
+                upload_id=str(upload_id),
+                error_class=type(exc).__name__,
+            )
 
 
 def _dispatch_document_cleanup(
@@ -1688,6 +1817,7 @@ def _dispatch_document_cleanup(
     upload_id: str,
     gcs_keys: set[str],
     structured_ids: list[uuid.UUID],
+    refresh_contract_products: bool = False,
     background_tasks: BackgroundTasks | None = None,
     bucket: str | None = None,
     reader: Any = None,
@@ -1711,6 +1841,7 @@ def _dispatch_document_cleanup(
                 "upload_id": str(upload_id),
                 "gcs_keys": sorted_keys,
                 "structured_ids": str_ids,
+                "refresh_contract_products": refresh_contract_products,
             },
             queue="ingestion_tasks",
         )
@@ -1737,6 +1868,7 @@ def _dispatch_document_cleanup(
             upload_id=str(upload_id),
             gcs_keys=sorted_keys,
             structured_ids=str_ids,
+            refresh_contract_products=refresh_contract_products,
             bucket=bucket,
             reader=reader,
         )
@@ -1762,9 +1894,9 @@ async def delete_document(
     is offloaded asynchronously to a Celery worker, ensuring the user is never
     stuck waiting on remote network calls.
 
-    Only settled uploads (``completed`` or ``failed``) may be deleted. Pending,
-    staged, and processing leases are rejected so a running worker cannot
-    recreate derived rows immediately after the delete.
+    In-flight uploads are marked for cancellation before derived rows are
+    removed. The hidden lease tombstone prevents workers from recreating data
+    and lets cleanup retry if GCS, Qdrant, or the task queue is unavailable.
 
     Args:
         document_id: Upload lease id shown by the Document Explorer.
@@ -1775,34 +1907,56 @@ async def delete_document(
         reader: GCS object reader (fake in tests).
 
     Raises:
-        HTTPException: 404 unknown document, 409 while the upload is still in
-            flight or when a foreign key still blocks the delete.
+        HTTPException: 404 unknown document or 409 when a foreign key still
+            blocks the delete.
     """
-    lease = await _load_lease(document_id, session)
-    if lease.status not in {DbUploadStatus.COMPLETED, DbUploadStatus.FAILED}:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"cannot delete document while upload is {lease.status.value}",
+    try:
+        lease = await session.get(
+            UploadRow,
+            document_id,
+            with_for_update=True,
+            populate_existing=True,
         )
+    except TypeError:
+        # Lightweight session doubles used by API integrations may implement
+        # only the basic ``get`` signature; production AsyncSession supports
+        # row locking, which serializes cancellation against pipeline writes.
+        lease = await session.get(UploadRow, document_id)
+    if lease is None or lease.tenant_id != DEFAULT_TENANT_ID:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="document not found")
 
     tenant_id = lease.tenant_id
     upload_id = lease.id
     user_id = str(getattr(user, "id", ""))
-
-    artifact = (
-        await session.execute(
-            select(ExtractionArtifact).where(
-                ExtractionArtifact.upload_id == lease.id,
-                ExtractionArtifact.tenant_id == tenant_id,
+    if getattr(lease, "deletion_requested_at", None) is None:
+        lease.deletion_requested_at = datetime.now(UTC)
+        artifact = (
+            await session.execute(
+                select(ExtractionArtifact).where(
+                    ExtractionArtifact.upload_id == lease.id,
+                    ExtractionArtifact.tenant_id == tenant_id,
+                )
             )
+        ).scalar_one_or_none()
+        structured_ids, gcs_keys = await _delete_document_cascade(
+            session,
+            lease=lease,
+            artifact=artifact,
+            preserve_upload_row=True,
         )
-    ).scalar_one_or_none()
-
-    structured_ids, gcs_keys = await _delete_document_cascade(
-        session,
-        lease=lease,
-        artifact=artifact,
-    )
+        lease.deletion_cleanup_gcs_keys = sorted(gcs_keys)
+        lease.deletion_cleanup_document_ids = [str(value) for value in structured_ids]
+        refresh_contract_products = bool(
+            getattr(lease, "deletion_refresh_contract_products", False)
+        )
+    else:
+        gcs_keys = set(lease.deletion_cleanup_gcs_keys or [])
+        gcs_keys.add(lease.gcs_key)
+        gcs_keys.add(f"artifacts/{tenant_id}/{lease.id}/extraction.json")
+        structured_ids = [
+            uuid.UUID(value) for value in (lease.deletion_cleanup_document_ids or [])
+        ]
+        refresh_contract_products = lease.deletion_refresh_contract_products
 
     try:
         await session.commit()
@@ -1824,6 +1978,7 @@ async def delete_document(
         upload_id=str(upload_id),
         gcs_keys=gcs_keys,
         structured_ids=structured_ids,
+        refresh_contract_products=refresh_contract_products,
         background_tasks=background_tasks,
         bucket=settings.gcs_raw_bucket,
         reader=reader,
@@ -2168,7 +2323,7 @@ async def commit_contract_review(
         HTTPException: When review is absent, already committed, or conflicts
             with an existing contract number.
     """
-    upload = await _load_lease(document_id, session)
+    upload = await _lock_live_lease(document_id, session)
     artifact = (
         await session.execute(
             select(ExtractionArtifact)
@@ -2521,7 +2676,7 @@ async def commit_invoice_review(
             already committed, or the invoice number conflicts with another
             document.
     """
-    upload = await _load_lease(document_id, session)
+    upload = await _lock_live_lease(document_id, session)
     artifact = (
         await session.execute(
             select(ExtractionArtifact)

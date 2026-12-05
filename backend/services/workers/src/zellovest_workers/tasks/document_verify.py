@@ -55,6 +55,7 @@ from zellovest_shared.contract_versioning import (
 from zellovest_shared.db.session import get_sync_engine
 from zellovest_shared.logging_conf import get_logger
 from zellovest_workers.celery_app import QUEUE_DOCUMENTS, celery_app
+from zellovest_workers.tasks.document_lifecycle import get_active_upload
 
 logger = get_logger(__name__)
 
@@ -279,7 +280,7 @@ def _persist_contract_review(
     low_confidence_fields: dict[str, float],
     review_reason: str | None = None,
     parent_contract_required: bool = False,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Persist uncertain contract terms for a human to review and commit.
 
     A committed review is never replaced: once a reviewer has verified the
@@ -346,6 +347,23 @@ def _persist_contract_review(
         document = session.get(DocumentRow, document_id)
         if document is None:
             raise ValueError(f"document {document_id} no longer exists")
+        if document.upload_id is not None:
+            upload = get_active_upload(
+                session,
+                tenant_id=tenant_id,
+                upload_id=document.upload_id,
+                lock=True,
+            )
+            if upload is None:
+                logger.info(
+                    "contract_review_skip_deleted_upload",
+                    tenant_id=tenant_id,
+                    document_id=str(document_id),
+                )
+                return None
+            document = session.get(DocumentRow, document_id, populate_existing=True)
+            if document is None:
+                return None
         if document.upload_id is None:
             raise ValueError(
                 f"document {document_id} has no upload id for its review record"
@@ -1481,6 +1499,25 @@ def verify_and_upsert(
         if doc is None:
             logger.warning("verify_not_found", document_id=document_id)
             return {"document_id": document_id, "status": "failed", "error": "not found"}
+        if doc.tenant_id != tenant_id:
+            return {
+                "tenant_id": tenant_id,
+                "document_id": document_id,
+                "status": "skipped",
+                "reason": "tenant mismatch",
+            }
+        if doc.upload_id is not None and get_active_upload(
+            session,
+            tenant_id=tenant_id,
+            upload_id=doc.upload_id,
+        ) is None:
+            logger.info("verify_skip_deleted_upload", tenant_id=tenant_id, document_id=document_id)
+            return {
+                "tenant_id": tenant_id,
+                "document_id": document_id,
+                "status": "skipped",
+                "reason": "upload was deleted",
+            }
 
         artifact = session.execute(
             select(ExtractionArtifact).where(
@@ -1569,6 +1606,13 @@ def verify_and_upsert(
                 overall_confidence=extraction_confidence,
                 low_confidence_fields=contract_low_confidence_fields,
             )
+            if review_data is None:
+                return {
+                    "tenant_id": tenant_id,
+                    "document_id": document_id,
+                    "status": "skipped",
+                    "reason": "upload was deleted during verification",
+                }
             return {
                 "tenant_id": tenant_id,
                 "document_id": document_id,
@@ -1599,6 +1643,17 @@ def verify_and_upsert(
             doc = session.get(DocumentRow, doc_key)
             text = ""
             if doc is not None:
+                if doc.upload_id is not None and get_active_upload(
+                    session,
+                    tenant_id=tenant_id,
+                    upload_id=doc.upload_id,
+                ) is None:
+                    return {
+                        "tenant_id": tenant_id,
+                        "document_id": document_id,
+                        "status": "skipped",
+                        "reason": "upload was deleted during verification",
+                    }
                 artifact = session.execute(
                     select(ExtractionArtifact).where(
                         ExtractionArtifact.upload_id == doc.upload_id
@@ -1627,30 +1682,46 @@ def verify_and_upsert(
                 "reextract_task_id": str(reextract_result.id),
             }
 
-    # ------------------------------------------------------------------
-    # Stage 6 — Vendor resolution
-    # ------------------------------------------------------------------
+    # Stage 6 and 7 share a short transaction guarded by the upload lease.
+    # Cancellation either waits for this transaction and removes its output,
+    # or this task observes the deletion marker and writes nothing.
     vendor_name = extracted_data.get("vendor_name")
     vendor_id: uuid.UUID | None = None
     try:
         engine = get_sync_engine()
         with Session(engine) as session:
+            active_document = session.get(DocumentRow, doc_key)
+            if active_document is None or active_document.tenant_id != tenant_id:
+                return {
+                    "tenant_id": tenant_id,
+                    "document_id": document_id,
+                    "status": "skipped",
+                    "reason": "document was deleted before persistence",
+                }
+            upload_id = active_document.upload_id
+            if upload_id is not None:
+                upload = get_active_upload(
+                    session,
+                    tenant_id=tenant_id,
+                    upload_id=upload_id,
+                    lock=True,
+                )
+                if upload is None:
+                    return {
+                        "tenant_id": tenant_id,
+                        "document_id": document_id,
+                        "status": "skipped",
+                        "reason": "upload was deleted before persistence",
+                    }
+            doc = session.get(DocumentRow, doc_key, populate_existing=True)
+            if doc is None or doc.tenant_id != tenant_id:
+                return {
+                    "tenant_id": tenant_id,
+                    "document_id": document_id,
+                    "status": "skipped",
+                    "reason": "document was deleted before persistence",
+                }
             vendor_id = _resolve_vendor(session, tenant_id, vendor_name)
-            session.commit()
-    except Exception as exc:
-        logger.warning(
-            "verify_vendor_resolve_failed",
-            tenant_id=tenant_id,
-            document_id=document_id,
-            error_class=type(exc).__name__,
-        )
-
-    # ------------------------------------------------------------------
-    # Stage 7 — Idempotent Postgres upsert
-    # ------------------------------------------------------------------
-    try:
-        engine = get_sync_engine()
-        with Session(engine) as session:
             if document_type == "invoice":
                 entity_id = _upsert_invoice(
                     session,
@@ -1679,7 +1750,7 @@ def verify_and_upsert(
                 )
 
             # Update document status.
-            doc = session.get(DocumentRow, doc_key)
+            doc = session.get(DocumentRow, doc_key, populate_existing=True)
             if doc is not None and entity_id is not None:
                 doc.status = "extracted"
 
@@ -1810,6 +1881,14 @@ def verify_and_upsert(
             review_reason=str(exc),
             parent_contract_required=exc.parent_required,
         )
+        if review_data is None:
+            return {
+                "tenant_id": tenant_id,
+                "document_id": document_id,
+                "document_type": document_type,
+                "status": "skipped",
+                "reason": "upload was deleted during verification",
+            }
         logger.info(
             "contract_lineage_review_required",
             tenant_id=tenant_id,
@@ -1834,9 +1913,25 @@ def verify_and_upsert(
             engine = get_sync_engine()
             with Session(engine) as session:
                 doc = session.get(DocumentRow, doc_key)
-                if doc is not None:
-                    doc.status = "review_needed"
-                    session.commit()
+                if doc is not None and doc.tenant_id == tenant_id:
+                    if doc.upload_id is not None:
+                        upload = get_active_upload(
+                            session,
+                            tenant_id=tenant_id,
+                            upload_id=doc.upload_id,
+                            lock=True,
+                        )
+                        if upload is None:
+                            return {
+                                "tenant_id": tenant_id,
+                                "document_id": document_id,
+                                "status": "skipped",
+                                "reason": "upload was deleted during verification",
+                            }
+                    doc = session.get(DocumentRow, doc_key, populate_existing=True)
+                    if doc is not None:
+                        doc.status = "review_needed"
+                        session.commit()
         except Exception:
             pass
         return {
