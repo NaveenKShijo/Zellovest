@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from zellovest_shared.db.intelligence import (
     AlertStatus,
+    ExceptionStatus,
     MaverickAlert,
     ReconciliationException,
     SavingsKind,
@@ -30,6 +31,10 @@ from zellovest_shared.logging_conf import get_logger
 from zellovest_shared.pricing import to_decimal
 
 from zellovest_procurement.api.deps import get_current_user, get_db_session
+from zellovest_procurement.services.ap_reconciliation import (
+    current_audit_recovery,
+    is_current_exception,
+)
 from zellovest_procurement.schemas.savings import (
     MaverickConsolidationSavingsRequest,
     OverbillSavingsRequest,
@@ -157,7 +162,7 @@ async def register_overbill_savings(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> SavingsLedgerResponse:
-    """Register an open positive AP variance as potential hard-cash recovery."""
+    """Register net supported current-run exposure as potential hard-cash recovery."""
     exception = await session.scalar(
         select(ReconciliationException).where(
             ReconciliationException.id == body.exception_id,
@@ -174,13 +179,29 @@ async def register_overbill_savings(
     )
     if invoice is None:
         raise HTTPException(status_code=409, detail="exception source invoice is unavailable")
+    if not is_current_exception(invoice, exception):
+        raise HTTPException(status_code=409, detail="exception belongs to a superseded audit run")
+    if exception.status not in {ExceptionStatus.OPEN, ExceptionStatus.ACKNOWLEDGED}:
+        raise HTTPException(status_code=409, detail="only open or acknowledged findings can be staged")
+    recovery = await current_audit_recovery(
+        session,
+        tenant_id=current_user.tenant_id,
+        invoice=invoice,
+        trigger_exception=exception,
+    )
+    if recovery is None:
+        raise HTTPException(
+            status_code=422,
+            detail="exception does not support a positive net monetary recovery",
+        )
+    source_id, amount = recovery
     return await _create_potential_entry(
         session,
         tenant_id=current_user.tenant_id,
-        source_type="overbill",
-        source_id=exception.id,
+        source_type="overbill_audit",
+        source_id=source_id,
         vendor_id=invoice.vendor_id,
-        amount=to_decimal(exception.variance_amount),
+        amount=amount,
         currency=invoice.currency,
         kind=SavingsKind.HARD_CASH,
         notes=body.notes,

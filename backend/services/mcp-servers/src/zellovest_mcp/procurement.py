@@ -50,10 +50,17 @@ from zellovest_shared.db.transact import (
 from zellovest_shared.mcp_contracts import MCP_PROCUREMENT
 from zellovest_shared.pricing import (
     PRICE_TOLERANCE,
-    compare_unit_price,
+    evaluate_freight_terms,
+    evaluate_invoice_line,
+    invoice_amount_reconciliation,
+    invoice_adjustments_from_metadata,
+    is_freight_line,
     normalize_text,
     optional_decimal,
+    payment_term_days,
     severity_for_variance,
+    tax_rate,
+    term_effective_on,
     to_decimal,
     within_quantity,
 )
@@ -198,6 +205,7 @@ def _term_json(term: ContractTermsVersion) -> dict[str, Any]:
         "tax_rule": term.tax_rule,
         "payment_terms": term.payment_terms,
         "escalation_pct": str(term.escalation_pct) if term.escalation_pct is not None else None,
+        "escalation_mode": term.escalation_mode,
         "effective_from": _iso(term.effective_from),
         "effective_to": _iso(term.effective_to),
         "amendment_document_id": (
@@ -223,6 +231,12 @@ def _invoice_json(invoice: Invoice, vendor: Vendor | None) -> dict[str, Any]:
         "tax_amount": _money(invoice.tax_amount),
         "total_amount": _money(invoice.total_amount),
         "status": _enum(invoice.status),
+        "reconciliation_status": invoice.reconciliation_status,
+        "current_reconciliation_run_id": (
+            str(invoice.current_reconciliation_run_id)
+            if invoice.current_reconciliation_run_id
+            else None
+        ),
         "payment_status": invoice.payment_status,
         "approval_status": invoice.approval_status,
     }
@@ -272,6 +286,17 @@ def _latest_terms(rows: Iterable[ContractTermsVersion]) -> list[ContractTermsVer
         if current is None or row.version_no > current.version_no:
             latest[row.contract_line_id] = row
     return sorted(latest.values(), key=lambda row: (row.line_no, row.version_no))
+
+
+def _invoice_line_matches_term(line: InvoiceLineItem, term: ContractTermsVersion) -> bool:
+    """Match a billed product by code when both sides have it, else description."""
+    line_code = normalize_text(line.product_code)
+    term_code = normalize_text(term.product_code)
+    if line_code and term_code:
+        return line_code == term_code
+    return bool(normalize_text(line.description)) and normalize_text(line.description) == normalize_text(
+        term.description
+    )
 
 
 async def _find_vendor(
@@ -512,6 +537,12 @@ async def get_invoice(context, arguments: dict[str, Any]) -> dict[str, Any]:
                     "rule_type": _enum(exception.rule_type),
                     "severity": exception.severity,
                     "status": _enum(exception.status),
+                    "audit_run_id": str(exception.audit_run_id) if exception.audit_run_id else None,
+                    "is_current": (
+                        exception.audit_run_id == invoice.current_reconciliation_run_id
+                        if invoice.current_reconciliation_run_id
+                        else exception.audit_run_id is None
+                    ),
                     "expected_value": (
                         _money(exception.expected_value)
                         if exception.expected_value is not None
@@ -971,6 +1002,12 @@ async def get_reconciliation_exception(context, arguments: dict[str, Any]) -> di
                 "rule_type": _enum(exception.rule_type),
                 "severity": exception.severity,
                 "status": _enum(exception.status),
+                "audit_run_id": str(exception.audit_run_id) if exception.audit_run_id else None,
+                "is_current": (
+                    exception.audit_run_id == invoice.current_reconciliation_run_id
+                    if invoice is not None and invoice.current_reconciliation_run_id
+                    else exception.audit_run_id is None
+                ),
                 "expected_value": (
                     _money(exception.expected_value)
                     if exception.expected_value is not None
@@ -985,13 +1022,23 @@ async def get_reconciliation_exception(context, arguments: dict[str, Any]) -> di
                     else None
                 ),
                 "variance_pct": _ratio(exception.variance_pct),
+                "measurement_variance": (
+                    str(exception.measurement_variance)
+                    if exception.measurement_variance is not None
+                    else None
+                ),
+                "variance_unit": exception.variance_unit,
                 "detected_at": _iso(exception.detected_at),
                 "resolved_at": _iso(exception.resolved_at),
                 "invoice_line_id": (
                     str(exception.invoice_line_id) if exception.invoice_line_id else None
                 ),
-                "contract_version_id": str(exception.contract_version_id),
-                "contract_term_id": str(exception.contract_term_id),
+                "contract_version_id": (
+                    str(exception.contract_version_id) if exception.contract_version_id else None
+                ),
+                "contract_term_id": (
+                    str(exception.contract_term_id) if exception.contract_term_id else None
+                ),
                 "document_id": (
                     str(invoice.document_id) if invoice and invoice.document_id else None
                 ),
@@ -1182,6 +1229,8 @@ async def compare_invoice_contract(context, arguments: dict[str, Any]) -> dict[s
         )
         if not contract_id:
             raise invalid("invoice has no contract; supply contract_id")
+        if invoice.contract_id and str(invoice.contract_id) != str(contract_id):
+            raise invalid("contract_id must match the invoice's verified agreement link")
         contract = await session.scalar(
             select(Contract).where(
                 Contract.tenant_id == context.tenant_id,
@@ -1192,25 +1241,29 @@ async def compare_invoice_contract(context, arguments: dict[str, Any]) -> dict[s
             raise not_found("contract")
 
         invoice_date = invoice.invoice_date.date()
-        candidates = (
-            await session.scalars(
-                select(ContractTermsVersion)
+        all_candidate_rows = (
+            await session.execute(
+                select(ContractTermsVersion, ContractVersion)
+                .join(
+                    ContractVersion,
+                    ContractVersion.id == ContractTermsVersion.contract_version_id,
+                )
                 .where(
                     ContractTermsVersion.tenant_id == context.tenant_id,
                     ContractTermsVersion.contract_id == contract.id,
-                    ContractTermsVersion.effective_from <= invoice_date,
                 )
-                .order_by(ContractTermsVersion.line_no, ContractTermsVersion.version_no)
+                .order_by(
+                    ContractTermsVersion.line_no,
+                    ContractTermsVersion.effective_from,
+                    ContractTermsVersion.version_no,
+                )
             )
         ).all()
         in_force = [
-            term
-            for term in candidates
-            if term.effective_to is None or term.effective_to >= invoice_date
+            (term, version)
+            for term, version in all_candidate_rows
+            if term_effective_on(term, invoice_date, version=version, contract=contract)
         ]
-        terms = _latest_terms(in_force)
-        by_code = {normalize_text(term.product_code): term for term in terms if term.product_code}
-        by_description = {normalize_text(term.description): term for term in terms}
 
         lines = (
             await session.scalars(
@@ -1223,27 +1276,76 @@ async def compare_invoice_contract(context, arguments: dict[str, Any]) -> dict[s
             )
         ).all()
 
-        contract_version_id = str(terms[0].contract_version_id) if terms else None
+        contract_version_id = str(in_force[0][1].id) if in_force else None
         results: list[dict[str, Any]] = []
         findings: list[dict[str, Any]] = []
+        matched_term_rows: list[tuple[InvoiceLineItem, ContractTermsVersion]] = []
         expected_total = _ZERO
         billed_total = _ZERO
+        contract_status = getattr(contract.status, "value", contract.status)
+        if contract_status in {"expired", "terminated"} and any(
+            term.effective_to is None
+            and version.effective_to is None
+            and version.contract_end_date is None
+            and contract.end_date is None
+            for term, version in in_force
+        ):
+            findings.append(
+                {
+                    "code": "contract_end_date_requires_review",
+                    "severity": "high",
+                    "message": (
+                        f"Agreement is {contract_status}, but no effective end date is recorded."
+                    ),
+                }
+            )
 
         for line in lines:
             quantity = to_decimal(line.quantity)
             billed_price = to_decimal(line.unit_price)
             billed_line = to_decimal(line.total)
             billed_total += billed_line
-            term = by_code.get(normalize_text(line.product_code)) or by_description.get(
-                normalize_text(line.description)
-            )
-            if term is None:
+            product_rows = [
+                (term, version)
+                for term, version in all_candidate_rows
+                if _invoice_line_matches_term(line, term)
+            ]
+            active_product_rows = [
+                (term, version)
+                for term, version in in_force
+                if _invoice_line_matches_term(line, term)
+            ]
+            matching_tiers = [
+                (term, version)
+                for term, version in active_product_rows
+                if within_quantity(term.qty_min, term.qty_max, quantity)
+            ]
+            if len(matching_tiers) == 1:
+                term, version = matching_tiers[0]
+            elif not matching_tiers and len(active_product_rows) == 1:
+                term, version = active_product_rows[0]
+            else:
+                term = version = None
+            if term is None or version is None:
+                date_mismatch = bool(product_rows) and not active_product_rows
                 findings.append(
                     {
-                        "code": "unmatched_invoice_line",
-                        "severity": "medium",
+                        "code": (
+                            "date_window_mismatch"
+                            if date_mismatch
+                            else "ambiguous_invoice_line"
+                            if product_rows
+                            else "unmatched_invoice_line"
+                        ),
+                        "severity": "high" if product_rows else "medium",
                         "line_no": line.line_no,
-                        "message": "no contract term matched this invoice line",
+                        "message": (
+                            "no contract term was effective on this invoice date"
+                            if date_mismatch
+                            else "multiple pricing tiers match this quantity; reviewer mapping is required"
+                            if product_rows
+                            else "no effective contract term matched this invoice line"
+                        ),
                     }
                 )
                 results.append(
@@ -1257,21 +1359,31 @@ async def compare_invoice_contract(context, arguments: dict[str, Any]) -> dict[s
                     }
                 )
                 continue
+            matched_term_rows.append((line, term))
             contract_price = to_decimal(term.unit_price)
-            expected_line = (contract_price * quantity).quantize(Decimal("0.01"))
+            evaluated = evaluate_invoice_line(
+                quantity=line.quantity,
+                billed_unit_price=line.unit_price,
+                billed_line_total=line.total,
+                term=term,
+                invoice_date=invoice_date,
+                contract_start_date=(version.contract_start_date or contract.start_date),
+            )
+            expected_price = to_decimal(evaluated["expected_unit_price"])
+            authorized_price = to_decimal(evaluated["authorized_unit_price"])
+            expected_line = (authorized_price * quantity).quantize(Decimal("0.01"))
             expected_total += expected_line
-            comparison = compare_unit_price(contract_price, billed_price)
-            quantity_ok = within_quantity(term.qty_min, term.qty_max, quantity)
-            total_variance = (billed_line - expected_line).quantize(Decimal("0.01"))
+            quantity_ok = bool(evaluated["quantity_within_bounds"])
+            total_variance = to_decimal(evaluated["variance_amount"]).quantize(Decimal("0.01"))
             line_findings: list[dict[str, Any]] = []
-            if comparison["exception"]:
+            if evaluated["price_exception"]:
                 line_findings.append(
                     {
-                        "code": "unit_price_variance",
-                        "severity": severity_for_variance(comparison["variance_pct"]),
+                        "code": "discount_omitted" if evaluated["discount_omitted"] else "unit_price_variance",
+                        "severity": severity_for_variance(evaluated["variance_pct"]),
                         "message": (
-                            f"billed {billed_price} vs contract {contract_price} "
-                            f"({comparison['variance_pct']}%)"
+                            f"billed {billed_price} vs expected {expected_price}; "
+                            f"authorized maximum {evaluated['authorized_unit_price']}"
                         ),
                     }
                 )
@@ -1286,14 +1398,18 @@ async def compare_invoice_contract(context, arguments: dict[str, Any]) -> dict[s
                         ),
                     }
                 )
-            if abs(total_variance) > PRICE_TOLERANCE:
+            line_math_variance = to_decimal(evaluated["line_total_variance"])
+            if evaluated["line_total_exception"]:
                 line_findings.append(
                     {
-                        "code": "line_total_variance",
+                        "code": "line_amount_mismatch",
                         "severity": severity_for_variance(
-                            float((total_variance / expected_line) * 100) if expected_line else None
+                            float(line_math_variance / billed_line * 100) if billed_line else None
                         ),
-                        "message": f"billed total differs by {total_variance}",
+                        "message": (
+                            f"billed line total {billed_line} differs from quantity × billed "
+                            f"unit price by {line_math_variance}"
+                        ),
                     }
                 )
             for finding in line_findings:
@@ -1309,16 +1425,143 @@ async def compare_invoice_contract(context, arguments: dict[str, Any]) -> dict[s
                     "quantity_within_bounds": quantity_ok,
                     "billed_unit_price": str(billed_price),
                     "contract_unit_price": str(contract_price),
-                    "variance_amount": comparison["variance_amount"],
-                    "variance_pct": comparison["variance_pct"],
+                    "variance_amount": str(total_variance),
+                    "variance_pct": evaluated["variance_pct"],
+                    "expected_unit_price": str(expected_price),
+                    "authorized_unit_price": evaluated["authorized_unit_price"],
                     "billed_total": str(billed_line),
                     "expected_total": str(expected_line),
-                    "line_total_variance": str(total_variance),
+                    "line_total_variance": str(line_math_variance),
                 }
             )
 
-        total_variance = (billed_total - expected_total).quantize(Decimal("0.01"))
-        variance_pct = float((total_variance / expected_total) * 100) if expected_total else None
+        freight_terms = [term.freight_terms for term, _ in in_force]
+        for line in lines:
+            if not is_freight_line(line.description, line.product_code):
+                continue
+            freight_result = evaluate_freight_terms(freight_terms, line.total)
+            if freight_result["status"] == "failed":
+                findings.append(
+                    {
+                        "code": "freight_overcharge",
+                        "severity": "medium",
+                        "line_no": line.line_no,
+                        "variance_amount": freight_result["variance_amount"],
+                        "message": (
+                            "Invoice bills freight despite effective agreement terms "
+                            f"that include it. Variance: {freight_result['variance_amount']} "
+                            f"{invoice.currency}."
+                        ),
+                    }
+                )
+            elif freight_result["status"] == "requires_review":
+                findings.append(
+                    {
+                        "code": "freight_terms_requires_review",
+                        "severity": "medium",
+                        "line_no": line.line_no,
+                        "message": (
+                            "Effective freight terms are missing, conflicting, or need "
+                            "reviewer interpretation."
+                        ),
+                    }
+                )
+
+        totals = invoice_amount_reconciliation(
+            lines=lines,
+            subtotal=invoice.subtotal,
+            tax_amount=invoice.tax_amount,
+            total_amount=invoice.total_amount,
+            adjustments=invoice_adjustments_from_metadata(invoice.extra),
+        )
+        for failed, code, message, value in (
+            (
+                not bool(totals["subtotal_exception"]),
+                "subtotal_mismatch",
+                "Invoice subtotal differs from the sum of line totals.",
+                totals["subtotal_variance"],
+            ),
+            (
+                not bool(totals["invoice_total_exception"]),
+                "invoice_total_mismatch",
+                "Invoice total differs from subtotal, tax, and recorded adjustments.",
+                totals["invoice_total_variance"],
+            ),
+        ):
+            if not failed:
+                findings.append(
+                    {
+                        "code": code,
+                        "severity": "medium",
+                        "message": f"{message} Variance: {value} {invoice.currency}.",
+                    }
+                )
+        if matched_term_rows:
+            tax_rules = [term.tax_rule for _, term in matched_term_rows]
+            rates = [tax_rate(value) for value in tax_rules]
+            if any(rate is None for rate in rates) and (
+                to_decimal(invoice.tax_amount) != 0
+                or any((value or "").strip() for value in tax_rules)
+            ):
+                findings.append(
+                    {
+                        "code": "tax_rule_requires_review",
+                        "severity": "medium",
+                        "message": "One or more matched tax rules need reviewer interpretation.",
+                    }
+                )
+            elif all(rate is not None for rate in rates):
+                expected_tax = sum(
+                    (
+                        to_decimal(line.total) * rate
+                        for (line, _), rate in zip(matched_term_rows, rates, strict=True)
+                        if rate is not None
+                    ),
+                    _ZERO,
+                ).quantize(Decimal("0.01"))
+                tax_variance = to_decimal(invoice.tax_amount) - expected_tax
+                if abs(tax_variance) > PRICE_TOLERANCE:
+                    findings.append(
+                        {
+                            "code": "tax_variance",
+                            "severity": severity_for_variance(
+                                float(tax_variance / expected_tax * 100) if expected_tax else 100.0
+                            ),
+                            "message": f"Billed tax differs from contractual tax by {tax_variance} {invoice.currency}.",
+                        }
+                    )
+        if invoice.due_date is not None and matched_term_rows:
+            payment_periods = [payment_term_days(term.payment_terms) for _, term in matched_term_rows]
+            if any(days is None for days in payment_periods):
+                findings.append(
+                    {
+                        "code": "payment_term_requires_review",
+                        "severity": "medium",
+                        "message": "One or more payment terms need reviewer interpretation.",
+                    }
+                )
+            elif len(set(payment_periods)) > 1:
+                findings.append(
+                    {
+                        "code": "payment_term_requires_review",
+                        "severity": "medium",
+                        "message": "Matched terms specify different payment periods.",
+                    }
+                )
+            else:
+                expected_days = int(payment_periods[0])
+                billed_days = (invoice.due_date.date() - invoice_date).days
+                if expected_days != billed_days:
+                    findings.append(
+                        {
+                            "code": "payment_term_variance",
+                            "severity": "medium",
+                            "measurement_variance_days": billed_days - expected_days,
+                            "message": f"Due date is {billed_days} days after invoice date; terms allow {expected_days} days.",
+                        }
+                    )
+        line_price_variance = (billed_total - expected_total).quantize(Decimal("0.01"))
+        variance_pct = float((line_price_variance / expected_total) * 100) if expected_total else None
         return {
             "invoice_id": str(invoice.id),
             "invoice_number": invoice.invoice_number,
@@ -1330,21 +1573,29 @@ async def compare_invoice_contract(context, arguments: dict[str, Any]) -> dict[s
             "totals": {
                 "billed_total": str(billed_total),
                 "expected_total": str(expected_total),
-                "variance_amount": str(total_variance),
+                "variance_amount": str(line_price_variance),
                 "variance_pct": variance_pct,
+                "subtotal": totals["billed_subtotal"],
+                "line_total_sum": totals["line_total_sum"],
+                "subtotal_variance": totals["subtotal_variance"],
+                "tax_amount": totals["billed_tax"],
+                "adjustments": totals["adjustment_total"],
+                "invoice_total": totals["billed_total"],
+                "invoice_total_variance": totals["invoice_total_variance"],
                 "currency": invoice.currency,
-                "within_tolerance": abs(total_variance) <= PRICE_TOLERANCE,
+                "within_tolerance": not findings,
             },
             "findings": findings,
             "methodology": (
-                "Invoice lines match contract terms effective on the invoice "
-                "date by product_code then normalized description. Unit price, "
-                "quantity bounds, and line totals use Decimal arithmetic with a "
-                f"{PRICE_TOLERANCE} absolute price tolerance."
+                "Invoice lines match terms effective on the invoice date by "
+                "product code/description and quantity tier. The shared evaluator "
+                "applies discounts, calendar-anniversary escalation caps, unit "
+                "price, quantity bounds, freight, line arithmetic, subtotal, tax, payment, and "
+                f"invoice-total checks with a {PRICE_TOLERANCE} tolerance."
             ),
             "summary": (
                 f"{invoice.invoice_number}: {len(findings)} findings, "
-                f"variance {total_variance} {invoice.currency}"
+                f"variance {line_price_variance} {invoice.currency}"
             ),
         }
 
@@ -1527,6 +1778,7 @@ async def calculate_spend(context, arguments: dict[str, Any]) -> dict[str, Any]:
         grand_total = _ZERO
 
         async def add_invoices() -> None:
+            """Add invoice amounts to the selected spend groups."""
             nonlocal grand_total
             stmt = (
                 select(Invoice, Vendor)
@@ -1550,6 +1802,7 @@ async def calculate_spend(context, arguments: dict[str, Any]) -> dict[str, Any]:
                 display[key] = label
 
         async def add_cards() -> None:
+            """Add card transaction amounts to the selected spend groups."""
             nonlocal grand_total
             stmt = (
                 select(CardTransaction, Vendor, Department)

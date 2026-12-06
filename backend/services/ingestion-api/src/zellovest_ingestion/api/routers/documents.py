@@ -173,6 +173,7 @@ def _term_values(term: Any) -> dict[str, Any]:
         "payment_terms": term.payment_terms,
         "freight_terms": term.freight_terms,
         "escalation_pct": term.escalation_pct,
+        "escalation_mode": term.escalation_mode,
     }
 
 
@@ -207,9 +208,22 @@ async def _append_contract_version(
     )
     version_start = min(term.effective_from for term in terms)
     if latest is not None and version_start <= latest.effective_from:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="A new contract version must take effect after the latest version; review or rebase this backdated change.",
+        return await _insert_backdated_contract_version(
+            session,
+            tenant_id=tenant_id,
+            contract=contract,
+            document=document,
+            change_type=change_type,
+            title=title,
+            start_date=start_date,
+            end_date=end_date,
+            renewal_date=renewal_date,
+            notice_period_days=notice_period_days,
+            auto_renew=auto_renew,
+            termination_clause=termination_clause,
+            terms=terms,
+            removed_line_ids=removed_line_ids,
+            latest=latest,
         )
 
     version_no = (latest.version_no if latest else 0) + 1
@@ -419,12 +433,259 @@ async def _append_contract_version(
                 payment_terms=term.payment_terms,
                 freight_terms=term.freight_terms,
                 escalation_pct=term.escalation_pct,
+                escalation_mode=term.escalation_mode,
                 effective_from=term.effective_from,
                 effective_to=term.effective_to,
                 amendment_document_id=document.id,
             )
         )
     return version, new_term_ids
+
+
+async def _insert_backdated_contract_version(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    contract: ContractRow,
+    document: DocumentRow,
+    change_type: str,
+    title: str | None,
+    start_date: date,
+    end_date: date | None,
+    renewal_date: date | None,
+    notice_period_days: int | None,
+    auto_renew: bool,
+    termination_clause: str | None,
+    terms: list[Any],
+    removed_line_ids: list[uuid.UUID],
+    latest: ContractVersionRow,
+) -> tuple[ContractVersionRow, list[uuid.UUID]]:
+    """Reconstruct a historical amendment by splitting only affected term ranges."""
+    all_terms = list(
+        (
+            await session.scalars(
+                select(ContractTermsVersionRow)
+                .where(
+                    ContractTermsVersionRow.tenant_id == tenant_id,
+                    ContractTermsVersionRow.contract_id == contract.id,
+                )
+                .order_by(
+                    ContractTermsVersionRow.effective_from,
+                    ContractTermsVersionRow.version_no,
+                )
+                .with_for_update()
+            )
+        ).all()
+    )
+    version_start = min(term.effective_from for term in terms)
+    representatives: dict[uuid.UUID, ContractTermsVersionRow] = {}
+    for term in all_terms:
+        current = representatives.get(term.contract_line_id)
+        if current is None or (term.effective_from <= version_start, term.version_no) > (
+            current.effective_from <= version_start,
+            current.version_no,
+        ):
+            representatives[term.contract_line_id] = term
+
+    assignments: list[tuple[Any, ContractTermsVersionRow | None, uuid.UUID]] = []
+    seen_line_ids: set[uuid.UUID] = set()
+    next_line_no = max((term.line_no for term in all_terms), default=0) + 1
+    for incoming in terms:
+        try:
+            previous = match_contract_line(incoming.model_dump(), list(representatives.values()))
+        except AmbiguousContractLineError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+        if previous is not None:
+            line_id = previous.contract_line_id
+            if line_id in seen_line_ids:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Multiple amendment rows map to one product line; map each pricing tier separately.",
+                )
+            seen_line_ids.add(line_id)
+        else:
+            line = ContractLineRow(
+                id=uuid.uuid4(),
+                tenant_id=tenant_id,
+                contract_id=contract.id,
+                initial_document_id=document.id,
+            )
+            session.add(line)
+            await session.flush()
+            line_id = line.id
+        assignments.append((incoming, previous, line_id))
+
+    by_line = {str(line_id): previous for _, previous, line_id in assignments}
+    removed = {str(line_id) for line_id in removed_line_ids}
+    if not removed.issubset({str(line_id) for line_id in representatives}):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A removed product line does not belong to the selected parent contract.",
+        )
+    if removed.intersection(by_line):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A product line cannot be both changed and removed.",
+        )
+
+    future_versions = (
+        await session.scalars(
+            select(ContractVersionRow)
+            .where(
+                ContractVersionRow.tenant_id == tenant_id,
+                ContractVersionRow.contract_id == contract.id,
+                ContractVersionRow.effective_from > version_start,
+            )
+            .order_by(ContractVersionRow.effective_from, ContractVersionRow.version_no)
+        )
+    ).all()
+    version_end = (
+        future_versions[0].effective_from - timedelta(days=1) if future_versions else None
+    )
+    if version_end is not None and any(term.effective_from > version_end for term in terms):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The imported terms span an existing future amendment; reconstruct each effective period separately.",
+        )
+    version_no = latest.version_no + 1
+    version = ContractVersionRow(
+        id=uuid.uuid4(),
+        tenant_id=tenant_id,
+        contract_id=contract.id,
+        version_no=version_no,
+        source_document_id=document.id,
+        parent_version_id=latest.id,
+        change_type=ContractChangeType(change_type),
+        effective_from=version_start,
+        effective_to=version_end,
+        title=title or contract.title,
+        contract_start_date=start_date,
+        contract_end_date=end_date,
+        renewal_date=renewal_date,
+        notice_period_days=notice_period_days,
+        auto_renew=auto_renew,
+        termination_clause=termination_clause or contract.termination_clause,
+    )
+    session.add(version)
+    await session.flush()
+
+    history_by_line: dict[uuid.UUID, list[ContractTermsVersionRow]] = {}
+    for term in all_terms:
+        history_by_line.setdefault(term.contract_line_id, []).append(term)
+
+    for line_id_text in removed:
+        line_id = uuid.UUID(line_id_text)
+        active = next(
+            (
+                term
+                for term in history_by_line.get(line_id, [])
+                if term.effective_from <= version_start
+                and (term.effective_to is None or term.effective_to >= version_start)
+            ),
+            None,
+        )
+        if active is not None:
+            if active.effective_from >= version_start:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A removed product line shares the amendment boundary; confirm the historical mapping.",
+                )
+            active.effective_to = version_start - timedelta(days=1)
+
+    next_ids: list[uuid.UUID] = []
+    for incoming, previous, line_id in assignments:
+        history = history_by_line.get(line_id, [])
+        active = next(
+            (
+                term
+                for term in sorted(
+                    history,
+                    key=lambda row: (row.effective_from, row.version_no),
+                    reverse=True,
+                )
+                if term.effective_from <= incoming.effective_from
+                and (term.effective_to is None or term.effective_to >= incoming.effective_from)
+            ),
+            None,
+        )
+        if active is not None and incoming.effective_from <= active.effective_from:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The amendment date matches an existing term boundary; confirm the historical term mapping.",
+            )
+        future_term_dates = [
+            term.effective_from
+            for term in history
+            if term.effective_from > incoming.effective_from
+        ]
+        end_candidates = [
+            term.effective_to
+            for term in (active,)
+            if term is not None and term.effective_to is not None
+        ]
+        if future_term_dates:
+            end_candidates.append(min(future_term_dates) - timedelta(days=1))
+        natural_end = min(end_candidates) if end_candidates else None
+        requested_end = incoming.effective_to
+        effective_to = (
+            min(requested_end, natural_end)
+            if requested_end is not None and natural_end is not None
+            else requested_end or natural_end
+        )
+        if active is not None:
+            active.effective_to = incoming.effective_from - timedelta(days=1)
+        if effective_to is not None and effective_to < incoming.effective_from:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The backdated term would have an empty effective period.",
+            )
+        await session.flush()
+        term_id = uuid.uuid4()
+        next_ids.append(term_id)
+        session.add(
+            ContractTermsVersionRow(
+                id=term_id,
+                tenant_id=tenant_id,
+                contract_id=contract.id,
+                contract_version_id=version.id,
+                contract_line_id=line_id,
+                version_no=version_no,
+                line_no=previous.line_no if previous is not None else next_line_no,
+                product_code=incoming.product_code,
+                description=incoming.description,
+                unit_price=incoming.unit_price,
+                currency=incoming.currency,
+                uom=incoming.uom,
+                qty_min=incoming.qty_min,
+                qty_max=incoming.qty_max,
+                discount_pct=incoming.discount_pct,
+                tax_rule=incoming.tax_rule,
+                payment_terms=incoming.payment_terms,
+                freight_terms=incoming.freight_terms,
+                escalation_pct=incoming.escalation_pct,
+                escalation_mode=incoming.escalation_mode,
+                effective_from=incoming.effective_from,
+                effective_to=effective_to,
+                amendment_document_id=document.id,
+            )
+        )
+        if previous is None:
+            next_line_no += 1
+
+    await session.flush()
+    logger.info(
+        "contract_timeline_reconstructed",
+        tenant_id=tenant_id,
+        contract_id=str(contract.id),
+        version_id=str(version.id),
+        version_no=version_no,
+        effective_from=version_start.isoformat(),
+        term_count=len(next_ids),
+    )
+    return version, next_ids
 
 
 async def _resolve_or_create_vendor(
@@ -1364,6 +1625,7 @@ async def _load_structured_data(
                     "effective_from": term.effective_from,
                     "effective_to": term.effective_to,
                     "escalation_pct": term.escalation_pct,
+                    "escalation_mode": term.escalation_mode,
                     "payment_terms": term.payment_terms,
                     "freight_terms": term.freight_terms,
                     "tax_rule": term.tax_rule,
@@ -2051,6 +2313,20 @@ async def commit_contract_review(
             terms=body.terms,
             removed_line_ids=body.removed_contract_line_ids,
         )
+        invalidated = await session.execute(
+            update(InvoiceRow)
+            .where(
+                InvoiceRow.tenant_id == upload.tenant_id,
+                InvoiceRow.vendor_id == contract.vendor_id,
+            )
+            .values(reconciliation_status="pending")
+        )
+        logger.info(
+            "contract_change_invalidated_invoice_audits",
+            tenant_id=upload.tenant_id,
+            contract_id=str(contract.id),
+            affected_invoice_count=max(0, invalidated.rowcount or 0),
+        )
     except HTTPException:
         await session.rollback()
         raise
@@ -2097,6 +2373,7 @@ async def commit_contract_review(
             "escalation_pct": (
                 str(term.escalation_pct) if term.escalation_pct is not None else ""
             ),
+            "escalation_mode": term.escalation_mode,
             "payment_terms": term.payment_terms or "",
             "freight_terms": term.freight_terms or "",
             "tax_rule": term.tax_rule or "",
@@ -2359,6 +2636,7 @@ async def commit_invoice_review(
     invoice_metadata.pop("commercial_review_reason", None)
     invoice_metadata.pop("commercial_exception_count", None)
     invoice.extra = invoice_metadata
+    invoice.reconciliation_status = "pending"
 
     existing_lines = (
         (

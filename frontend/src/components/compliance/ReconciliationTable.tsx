@@ -62,6 +62,24 @@ const RULE_BADGE_STYLES: Record<
     color: '#B7950B',
     border: '#F9E79F',
   },
+  line_amount: {
+    label: 'Line Amount Mismatch',
+    bg: 'var(--color-danger-subtle)',
+    color: 'var(--color-danger)',
+    border: 'var(--color-danger-border)',
+  },
+  subtotal: {
+    label: 'Subtotal Mismatch',
+    bg: 'var(--color-warning-subtle)',
+    color: 'var(--color-warning)',
+    border: 'var(--color-warning-border)',
+  },
+  invoice_total: {
+    label: 'Invoice Total Mismatch',
+    bg: 'var(--color-warning-subtle)',
+    color: 'var(--color-warning)',
+    border: 'var(--color-warning-border)',
+  },
 };
 
 const STATUS_PILL_STYLES: Record<string, { bg: string; color: string; label: string }> = {
@@ -179,14 +197,18 @@ export function ReconciliationTable({
                 <td style={{ padding: '14px 16px' }}>
                   <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{item.vendorName}</div>
                   <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)', marginTop: '2px' }}>
-                    {item.contractNumber} • {item.contractTitle}
+                    {item.contractNumber || 'Agreement needs review'}{item.contractTitle ? ` • ${item.contractTitle}` : ''}
                   </div>
                 </td>
 
                 {/* Discrepancy Amount */}
                 <td style={{ padding: '14px 16px', textAlign: 'right' }}>
                   <div style={{ fontWeight: 700, color: 'var(--color-danger)', fontSize: '14px' }}>
-                    +{formatCurrency(item.discrepancyAmount, item.currency)}
+                    {item.discrepancyAmount > 0
+                      ? `+${formatCurrency(item.discrepancyAmount, item.currency)}`
+                      : item.measurementVariance != null
+                        ? `${item.measurementVariance > 0 ? '+' : ''}${item.measurementVariance} ${item.varianceUnit ?? 'units'}`
+                        : 'Control review'}
                   </div>
                   <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '2px' }}>
                     Total: {formatCurrency(item.totalAmount, item.currency)}

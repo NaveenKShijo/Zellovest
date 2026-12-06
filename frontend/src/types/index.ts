@@ -596,6 +596,7 @@ export interface ContractReviewCommitRequest {
     effective_from: string;
     effective_to: string | null;
     escalation_pct: number | null;
+    escalation_mode: 'cap' | 'fixed';
     payment_terms: string;
     freight_terms: string;
     tax_rule: string;
@@ -638,6 +639,55 @@ export interface InvoiceReviewCommitResponse {
   invoice_id: string;
   review_status: 'committed';
   reviewed_at: string;
+}
+
+export interface InvoiceTermCandidate {
+  term_id: string;
+  line_no: number;
+  product_code: string | null;
+  description: string | null;
+  unit_price: number;
+  currency: string;
+  qty_min: number | null;
+  qty_max: number | null;
+  discount_pct: number | null;
+  effective_from: string;
+  effective_to: string | null;
+}
+
+export interface InvoiceTermCandidatesResponse {
+  invoice_id: string;
+  invoice_date: string;
+  lines: Array<{
+    invoice_line_id: string;
+    line_no: number;
+    product_code: string | null;
+    description: string;
+    quantity: number;
+    unit_price: number;
+    total: number;
+  }>;
+  contracts: Array<{
+    contract_id: string;
+    contract_number: string;
+    title: string | null;
+    terms: InvoiceTermCandidate[];
+  }>;
+}
+
+export interface InvoiceTermMappingRequest {
+  contract_id: string;
+  line_mappings: Array<{
+    invoice_line_id: string;
+    contract_term_id: string;
+  }>;
+}
+
+export interface InvoiceTermMappingResponse {
+  invoice_id: string;
+  contract_id: string;
+  reconciliation_status: string;
+  task_id: string | null;
 }
 
 /** Short-lived signed GET URL (inline preview + download). */

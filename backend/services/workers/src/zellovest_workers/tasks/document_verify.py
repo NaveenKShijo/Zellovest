@@ -29,7 +29,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from zellovest_shared.db.models import Contract as ContractRow
@@ -453,6 +453,7 @@ def _resolve_vendor(
 
 
 def _parse_date(value: Any) -> datetime | None:
+    """Parse an ISO-like document date without inventing a fallback date."""
     if value is None or value == "":
         return None
     text = str(value)
@@ -464,7 +465,28 @@ def _parse_date(value: Any) -> datetime | None:
         return None
 
 
+def _invalidate_vendor_invoice_audits(
+    session: Session, *, tenant_id: str, vendor_id: uuid.UUID
+) -> int:
+    """Mark vendor invoices stale in the same transaction as a term change."""
+    result = session.execute(
+        update(InvoiceRow)
+        .where(InvoiceRow.tenant_id == tenant_id, InvoiceRow.vendor_id == vendor_id)
+        .values(reconciliation_status="pending")
+        .execution_options(synchronize_session=False)
+    )
+    affected = max(0, result.rowcount or 0)
+    logger.info(
+        "contract_change_invalidated_invoice_audits",
+        tenant_id=tenant_id,
+        vendor_id=str(vendor_id),
+        affected_invoice_count=affected,
+    )
+    return affected
+
+
 def _now_iso() -> str:
+    """Return the current UTC timestamp in ISO-8601 form."""
     return datetime.now(UTC).isoformat()
 
 
@@ -481,6 +503,7 @@ def _prov_entry(
     bbox: list[float] | None,
     method: str,
 ) -> dict[str, Any]:
+    """Build a structured provenance entry for a reviewer correction."""
     return {
         "document_id": str(document_id),
         "tenant_id": tenant_id,
@@ -509,7 +532,7 @@ def _upsert_invoice(
     data: dict[str, Any],
     vendor_id: uuid.UUID | None,
     provenance: list[dict[str, Any]],
-) -> uuid.UUID:
+) -> uuid.UUID | None:
     """Idempotent upsert for invoice header + line items."""
     existing = session.execute(
         select(InvoiceRow).where(
@@ -526,6 +549,41 @@ def _upsert_invoice(
         )
         return existing.id
 
+    invoice_date = _parse_date(data.get("invoice_date"))
+    if invoice_date is None:
+        document = session.get(DocumentRow, document_id)
+        artifact = (
+            session.execute(
+                select(ExtractionArtifact).where(
+                    ExtractionArtifact.upload_id == document.upload_id
+                )
+            ).scalar_one_or_none()
+            if document is not None and document.upload_id is not None
+            else None
+        )
+        reason = "Invoice date is missing or could not be parsed; confirm it before reconciliation."
+        if document is not None:
+            document.status = "review_needed"
+        if artifact is not None:
+            review_data = dict(artifact.review_data or {})
+            review_data.update(
+                {
+                    "status": "pending",
+                    "document_type": "invoice",
+                    "reason": reason,
+                    "missing_fields": ["invoice_date"],
+                    "commercial_match_required": True,
+                }
+            )
+            artifact.review_status = "pending"
+            artifact.review_data = review_data
+        logger.warning(
+            "invoice_date_review_required",
+            tenant_id=tenant_id,
+            document_id=str(document_id),
+        )
+        return None
+
     invoice_id = uuid.uuid4()
     now = datetime.now(UTC)
 
@@ -535,7 +593,7 @@ def _upsert_invoice(
         vendor_id=vendor_id,
         document_id=document_id,
         invoice_number=data["invoice_number"],
-        invoice_date=_parse_date(data.get("invoice_date")) or now,
+        invoice_date=invoice_date,
         due_date=_parse_date(data.get("due_date")),
         currency=data.get("currency", "USD"),
         subtotal=float(data.get("subtotal", 0) or 0),
@@ -744,6 +802,211 @@ def _upsert_po(
     return po_id
 
 
+def _insert_backdated_contract_version(
+    session: Session,
+    *,
+    tenant_id: str,
+    document_id: uuid.UUID,
+    contract: ContractRow,
+    latest: ContractVersionRow,
+    normalized_terms: list[dict[str, Any]],
+    data: dict[str, Any],
+    change_type: ContractChangeType,
+) -> uuid.UUID:
+    """Insert an older effective amendment by splitting affected term periods."""
+    all_terms = session.execute(
+        select(TermsRow)
+        .where(TermsRow.tenant_id == tenant_id, TermsRow.contract_id == contract.id)
+        .order_by(TermsRow.effective_from, TermsRow.version_no)
+        .with_for_update()
+    ).scalars().all()
+    version_start = min(term["effective_from"] for term in normalized_terms)
+    representatives: dict[uuid.UUID, TermsRow] = {}
+    for term in all_terms:
+        current = representatives.get(term.contract_line_id)
+        if current is None or (term.effective_from <= version_start, term.version_no) > (
+            current.effective_from <= version_start,
+            current.version_no,
+        ):
+            representatives[term.contract_line_id] = term
+
+    assignments: list[tuple[dict[str, Any], TermsRow | None, uuid.UUID]] = []
+    seen_line_ids: set[uuid.UUID] = set()
+    next_line_no = max((term.line_no for term in all_terms), default=0) + 1
+    for incoming in normalized_terms:
+        try:
+            previous = match_contract_line(incoming, list(representatives.values()))
+        except AmbiguousContractLineError as exc:
+            raise ContractReviewRequired(str(exc)) from exc
+        if previous is not None:
+            line_id = previous.contract_line_id
+            if line_id in seen_line_ids:
+                raise ContractReviewRequired(
+                    "Multiple amendment rows map to one product line; map each pricing tier separately."
+                )
+            seen_line_ids.add(line_id)
+        else:
+            line = ContractLineRow(
+                id=uuid.uuid4(),
+                tenant_id=tenant_id,
+                contract_id=contract.id,
+                initial_document_id=document_id,
+            )
+            session.add(line)
+            session.flush()
+            line_id = line.id
+        assignments.append((incoming, previous, line_id))
+
+    future_versions = session.execute(
+        select(ContractVersionRow)
+        .where(
+            ContractVersionRow.tenant_id == tenant_id,
+            ContractVersionRow.contract_id == contract.id,
+            ContractVersionRow.effective_from > version_start,
+        )
+        .order_by(ContractVersionRow.effective_from, ContractVersionRow.version_no)
+    ).scalars().all()
+    version_end = future_versions[0].effective_from - timedelta(days=1) if future_versions else None
+    if version_end is not None and any(
+        term["effective_from"] > version_end for term in normalized_terms
+    ):
+        raise ContractReviewRequired(
+            "The imported terms span an existing future amendment; reconstruct each effective period separately."
+        )
+    version_no = latest.version_no + 1
+    start_value = _parse_date(data.get("start_date"))
+    end_value = _parse_date(data.get("end_date"))
+    version = ContractVersionRow(
+        id=uuid.uuid4(),
+        tenant_id=tenant_id,
+        contract_id=contract.id,
+        version_no=version_no,
+        source_document_id=document_id,
+        parent_version_id=latest.id,
+        change_type=change_type,
+        effective_from=version_start,
+        effective_to=version_end,
+        title=data.get("title") or contract.title,
+        contract_start_date=start_value.date() if start_value else contract.start_date,
+        contract_end_date=end_value.date() if end_value else None,
+        renewal_date=(
+            _parse_date(data.get("renewal_date")).date()
+            if _parse_date(data.get("renewal_date"))
+            else None
+        ),
+        notice_period_days=(
+            int(data["notice_period_days"]) if data.get("notice_period_days") is not None else None
+        ),
+        auto_renew=bool(data.get("auto_renew", contract.auto_renew)),
+        termination_clause=data.get("termination_clause") or contract.termination_clause,
+    )
+    session.add(version)
+    session.flush()
+
+    term_rows: list[TermsRow] = []
+    for incoming, previous, line_id in assignments:
+        history = [term for term in all_terms if term.contract_line_id == line_id]
+        active = next(
+            (
+                term
+                for term in history
+                if term.effective_from <= incoming["effective_from"]
+                and (term.effective_to is None or term.effective_to >= incoming["effective_from"])
+            ),
+            None,
+        )
+        if active is not None and incoming["effective_from"] <= active.effective_from:
+            raise ContractReviewRequired(
+                "The amendment date matches an existing term boundary; confirm the timeline mapping before saving."
+            )
+        future_term_dates = [
+            term.effective_from
+            for term in history
+            if term.effective_from > incoming["effective_from"]
+        ]
+        end_candidates = [
+            term.effective_to
+            for term in (active,)
+            if term is not None and term.effective_to is not None
+        ]
+        if future_term_dates:
+            end_candidates.append(min(future_term_dates) - timedelta(days=1))
+        natural_end = min(end_candidates) if end_candidates else None
+        requested_end = incoming.get("effective_to")
+        effective_to = min(requested_end, natural_end) if requested_end and natural_end else (
+            requested_end or natural_end
+        )
+        if active is not None:
+            active.effective_to = incoming["effective_from"] - timedelta(days=1)
+        if effective_to is not None and effective_to < incoming["effective_from"]:
+            raise ContractReviewRequired("The historical term would have an empty effective period.")
+        line_no = previous.line_no if previous is not None else next_line_no
+        if previous is None:
+            next_line_no += 1
+        term_id = uuid.uuid4()
+        row = TermsRow(
+            id=term_id,
+            tenant_id=tenant_id,
+            contract_id=contract.id,
+            contract_version_id=version.id,
+            contract_line_id=line_id,
+            version_no=version_no,
+            line_no=line_no,
+            product_code=incoming.get("product_code"),
+            description=incoming.get("description"),
+            unit_price=float(incoming.get("unit_price", 0) or 0),
+            currency=str(incoming.get("currency") or "USD").upper(),
+            uom=incoming.get("uom"),
+            qty_min=float(incoming["qty_min"]) if incoming.get("qty_min") is not None else None,
+            qty_max=float(incoming["qty_max"]) if incoming.get("qty_max") is not None else None,
+            discount_pct=(
+                float(incoming["discount_pct"]) if incoming.get("discount_pct") is not None else None
+            ),
+            tax_rule=incoming.get("tax_rule"),
+            payment_terms=incoming.get("payment_terms"),
+            freight_terms=incoming.get("freight_terms"),
+            escalation_pct=(
+                float(incoming["escalation_pct"])
+                if incoming.get("escalation_pct") is not None
+                else None
+            ),
+            escalation_mode=str(incoming.get("escalation_mode") or "cap"),
+            effective_from=incoming["effective_from"],
+            effective_to=effective_to,
+            amendment_document_id=document_id,
+        )
+        term_rows.append(row)
+        session.add(row)
+        session.add(
+            ProvRow(
+                id=uuid.uuid4(),
+                document_id=document_id,
+                tenant_id=tenant_id,
+                entity_type="contract_term",
+                entity_id=term_id,
+                field_name=f"term_{incoming.get('product_code') or 'unknown'}_unit_price",
+                field_value_text=str(row.unit_price),
+                confidence=0.85,
+                extraction_method="human_verified_backdated_timeline",
+                extracted_at=datetime.now(UTC),
+            )
+        )
+    session.flush()
+    logger.info(
+        "contract_timeline_reconstructed",
+        tenant_id=tenant_id,
+        contract_id=str(contract.id),
+        version_id=str(version.id),
+        version_no=version_no,
+        effective_from=version_start.isoformat(),
+        term_count=len(term_rows),
+    )
+    _invalidate_vendor_invoice_audits(
+        session, tenant_id=tenant_id, vendor_id=contract.vendor_id
+    )
+    return contract.id
+
+
 def _upsert_contract(
     session: Session,
     *,
@@ -775,6 +1038,9 @@ def _upsert_contract(
             "This document is classified as an amendment and needs a parent contract.",
             parent_required=True,
         )
+    header_start_date = _parse_date(data.get("start_date"))
+    if change_type == ContractChangeType.ORIGINAL and header_start_date is None:
+        raise ContractReviewRequired("A verified contract start date is required before ledger commit.")
 
     already_committed = session.execute(
         select(ContractVersionRow).where(
@@ -818,11 +1084,7 @@ def _upsert_contract(
             document_id=document_id,
             contract_number=contract_number,
             title=data.get("title"),
-            start_date=(
-                _parse_date(data.get("start_date")).date()
-                if _parse_date(data.get("start_date"))
-                else datetime.now(UTC).date()
-            ),
+            start_date=header_start_date.date(),
             end_date=(
                 _parse_date(data.get("end_date")).date()
                 if _parse_date(data.get("end_date"))
@@ -854,7 +1116,11 @@ def _upsert_contract(
     for incoming in data.get("terms") or []:
         effective_from_value = _parse_date(incoming.get("effective_from"))
         if effective_from_value is None:
-            effective_from_value = _parse_date(data.get("start_date")) or datetime.now(UTC)
+            effective_from_value = header_start_date
+        if effective_from_value is None:
+            raise ContractReviewRequired(
+                "A verified effective date is required for every commercial term."
+            )
         effective_to_value = _parse_date(incoming.get("effective_to"))
         normalized_terms.append(
             {
@@ -884,8 +1150,15 @@ def _upsert_contract(
         .with_for_update()
     ).scalar_one_or_none()
     if latest is not None and version_start <= latest.effective_from:
-        raise ContractReviewRequired(
-            "This change is backdated relative to the latest version and needs reviewer rebase."
+        return _insert_backdated_contract_version(
+            session,
+            tenant_id=tenant_id,
+            document_id=document_id,
+            contract=contract,
+            latest=latest,
+            normalized_terms=normalized_terms,
+            data=data,
+            change_type=change_type,
         )
 
     parent_terms = (
@@ -1004,6 +1277,7 @@ def _upsert_contract(
                     payment_terms=old.payment_terms,
                     freight_terms=old.freight_terms,
                     escalation_pct=old.escalation_pct,
+                    escalation_mode=old.escalation_mode,
                     effective_from=version_start,
                     effective_to=old_end,
                     amendment_document_id=document_id,
@@ -1041,6 +1315,7 @@ def _upsert_contract(
                         payment_terms=old.payment_terms,
                         freight_terms=old.freight_terms,
                         escalation_pct=old.escalation_pct,
+                        escalation_mode=old.escalation_mode,
                         effective_from=version_start,
                         effective_to=carry_end,
                         amendment_document_id=document_id,
@@ -1081,6 +1356,7 @@ def _upsert_contract(
             payment_terms=term.get("payment_terms"),
             freight_terms=term.get("freight_terms"),
             escalation_pct=(float(term["escalation_pct"]) if term.get("escalation_pct") is not None else None),
+            escalation_mode=str(term.get("escalation_mode") or "cap"),
             effective_from=term["effective_from"],
             effective_to=term["effective_to"],
             amendment_document_id=document_id,
@@ -1120,6 +1396,9 @@ def _upsert_contract(
                 extracted_at=datetime.now(UTC),
             )
         )
+    _invalidate_vendor_invoice_audits(
+        session, tenant_id=tenant_id, vendor_id=contract.vendor_id
+    )
     return contract.id
 
 
@@ -1401,7 +1680,7 @@ def verify_and_upsert(
 
             # Update document status.
             doc = session.get(DocumentRow, doc_key)
-            if doc is not None:
+            if doc is not None and entity_id is not None:
                 doc.status = "extracted"
 
                 # Documents Explorer reads the canonical vendor link from the
@@ -1415,6 +1694,15 @@ def verify_and_upsert(
                     vendor_id=vendor_id,
                 )
             session.commit()
+
+        if entity_id is None:
+            return {
+                "tenant_id": tenant_id,
+                "document_id": document_id,
+                "document_type": document_type,
+                "status": "review_needed",
+                "reason": "Invoice date is missing or could not be parsed.",
+            }
 
         if document_type == "invoice":
             try:

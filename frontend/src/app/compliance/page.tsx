@@ -68,6 +68,10 @@ export default function CompliancePage() {
           cleanInvoicesCount: Number(raw.clean_invoices_count ?? raw.cleanInvoicesCount ?? 0),
           exceptionInvoicesCount: Number(raw.exception_invoices_count ?? raw.exceptionInvoicesCount ?? 0),
           unreconciledInvoicesCount: Number(raw.unreconciled_invoices_count ?? raw.unreconciledInvoicesCount ?? 0),
+          auditedInvoicesCount: Number(raw.audited_invoices_count ?? raw.auditedInvoicesCount ?? 0),
+          needsReviewInvoicesCount: Number(raw.needs_review_invoices_count ?? raw.needsReviewInvoicesCount ?? 0),
+          blockedInvoicesCount: Number(raw.blocked_invoices_count ?? raw.blockedInvoicesCount ?? 0),
+          failedAuditsCount: Number(raw.failed_audits_count ?? raw.failedAuditsCount ?? 0),
           cleanRatePct: Number(raw.clean_rate_pct ?? raw.cleanRatePct ?? 0),
         });
       } else {
@@ -98,6 +102,12 @@ export default function CompliancePage() {
                 : li.extendedVarianceAmount != null
                   ? Number(li.extendedVarianceAmount)
                   : undefined,
+              measurementVariance: li.measurement_variance != null
+                ? Number(li.measurement_variance)
+                : li.measurementVariance != null
+                  ? Number(li.measurementVariance)
+                  : null,
+              varianceUnit: String(li.variance_unit ?? li.varianceUnit ?? '') || null,
               variancePct: Number(li.variance_pct ?? li.variancePct ?? 0),
               rule: li.rule ?? 'price',
               explanation: li.explanation ?? 'Line item discrepancy.',
@@ -113,16 +123,25 @@ export default function CompliancePage() {
           dueDate: raw.due_date ?? raw.dueDate ?? '',
           totalAmount: Number(raw.total_amount ?? raw.totalAmount ?? 0),
           currency: raw.currency ?? 'USD',
-          discrepancyAmount: Math.abs(Number(raw.discrepancy_amount ?? raw.discrepancyAmount ?? 0)),
+          discrepancyAmount: Math.max(0, Number(raw.discrepancy_amount ?? raw.discrepancyAmount ?? 0)),
+          measurementVariance: raw.measurement_variance != null
+            ? Number(raw.measurement_variance)
+            : raw.measurementVariance != null
+              ? Number(raw.measurementVariance)
+              : null,
+          varianceUnit: String(raw.variance_unit ?? raw.varianceUnit ?? '') || null,
           primaryRule: raw.primary_rule ?? raw.primaryRule ?? 'price',
           ruleLabel: raw.rule_label ?? raw.ruleLabel ?? 'Price Discrepancy',
           severity: raw.severity ?? 'medium',
           status: raw.status ?? 'open',
-          contractId: String(raw.contract_id ?? raw.contractId),
-          contractNumber: raw.contract_number ?? raw.contractNumber ?? 'MSA-CONTRACT',
-          contractTitle: raw.contract_title ?? raw.contractTitle ?? 'Master Agreement',
+          contractId: (raw.contract_id ?? raw.contractId)
+            ? String(raw.contract_id ?? raw.contractId)
+            : null,
+          contractNumber: raw.contract_number ?? raw.contractNumber ?? '',
+          contractTitle: raw.contract_title ?? raw.contractTitle ?? '',
           poNumber: raw.po_number ?? raw.poNumber ?? null,
           detectedAt: raw.detected_at ?? raw.detectedAt ?? new Date().toISOString(),
+          resolvedAt: raw.resolved_at ?? raw.resolvedAt ?? null,
           investigationReason: raw.investigation_reason ?? raw.investigationReason ?? 'Audit exception flagged.',
           lineItemsComparison: mappedLineItems,
           } as unknown as ReconciliationItem);
@@ -163,7 +182,7 @@ export default function CompliancePage() {
         const q = searchQuery.toLowerCase();
         const matchesInv = item.invoiceNumber.toLowerCase().includes(q);
         const matchesVendor = item.vendorName.toLowerCase().includes(q);
-        const matchesContract = item.contractNumber.toLowerCase().includes(q);
+        const matchesContract = (item.contractNumber ?? '').toLowerCase().includes(q);
         if (!matchesInv && !matchesVendor && !matchesContract) {
           return false;
         }
@@ -222,7 +241,7 @@ export default function CompliancePage() {
         prev.map((it) => (it.id === itemId ? { ...it, status: 'resolved' as const } : it))
       );
       setIsModalOpen(false);
-      notify.success('Exception Resolved', 'Resolved and staged hard-cash recovery in the savings ledger.');
+      notify.success('Exception Resolved', 'The resolution is recorded. Supported monetary recoveries are staged when applicable.');
       void fetchData();
     } catch {
       notify.error('Resolution Failed', 'Could not resolve the selected reconciliation exception.');

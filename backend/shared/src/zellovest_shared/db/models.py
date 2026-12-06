@@ -456,6 +456,7 @@ from zellovest_shared.db.intelligence import (  # noqa: E402,F401
     OktaGroup,
     OktaGroupMembership,
     ReconciliationException,
+    ReconciliationAuditRun,
     RiskClass,
     SavingsKind,
     SavingsLedgerEntry,

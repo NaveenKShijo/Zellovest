@@ -15,7 +15,8 @@ export function APAuditKPIsBar({ kpis }: APAuditKPIsBarProps) {
       maximumFractionDigits: 0,
     }).format(val);
 
-  const auditedCount = kpis.cleanInvoicesCount + kpis.exceptionInvoicesCount;
+  const auditedCount = kpis.auditedInvoicesCount ?? (kpis.cleanInvoicesCount + kpis.exceptionInvoicesCount);
+  const completedExceptionCount = Math.max(0, auditedCount - kpis.cleanInvoicesCount);
   const hasAudited = auditedCount > 0;
 
   return (
@@ -165,7 +166,7 @@ export function APAuditKPIsBar({ kpis }: APAuditKPIsBarProps) {
             </span>
             <span style={{ fontSize: '13px', color: 'var(--text-muted)' }}>clean /</span>
             <span style={{ fontSize: '20px', fontWeight: 700, color: 'var(--color-danger)' }}>
-              {kpis.exceptionInvoicesCount}
+              {completedExceptionCount}
             </span>
             <span style={{ fontSize: '13px', color: 'var(--color-danger)' }}>exceptions</span>
           </div>
@@ -249,9 +250,9 @@ export function APAuditKPIsBar({ kpis }: APAuditKPIsBarProps) {
             <span style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>unreconciled</span>
           </div>
           <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '4px' }}>
-            {kpis.unreconciledInvoicesCount === 0
-              ? 'All invoices audited against contracts'
-              : 'Unreconciled invoices lack matching contracts or POs'}
+              {kpis.unreconciledInvoicesCount === 0
+                ? 'Every invoice has a completed audit'
+                : `${kpis.needsReviewInvoicesCount ?? 0} need review · ${kpis.blockedInvoicesCount ?? 0} blocked · ${kpis.failedAuditsCount ?? 0} failed`}
           </div>
         </div>
       </div>

@@ -94,7 +94,7 @@ class POStatus(str, enum.Enum):
 
 
 class InvoiceStatus(str, enum.Enum):
-    """Invoice lifecycle (``flagged`` = reconciliation exception open)."""
+    """Invoice approval and payment lifecycle, independent of reconciliation."""
 
     PENDING = "pending"
     APPROVED = "approved"
@@ -342,6 +342,9 @@ class ContractTermsVersion(Base):
     payment_terms: Mapped[str | None] = mapped_column(Text, nullable=True)
     freight_terms: Mapped[str | None] = mapped_column(Text, nullable=True)
     escalation_pct: Mapped[float | None] = mapped_column(Numeric(7, 4), nullable=True)
+    escalation_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="cap", server_default="cap"
+    )
     effective_from: Mapped[date] = mapped_column(Date, nullable=False)
     effective_to: Mapped[date | None] = mapped_column(Date, nullable=True)
     amendment_document_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -429,6 +432,18 @@ class Invoice(Base):
     )
     contract_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("contracts.id"), nullable=True
+    )
+    current_reconciliation_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            "reconciliation_audit_runs.id",
+            name="fk_invoices_current_reconciliation_run",
+            use_alter=True,
+        ),
+        nullable=True,
+    )
+    reconciliation_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="pending", server_default="pending", index=True
     )
     po_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("purchase_orders.id"), nullable=True

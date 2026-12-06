@@ -52,6 +52,9 @@ class ExceptionRule(str, enum.Enum):
     FREIGHT = "freight"
     PAYMENT_TERM = "payment_term"
     MISSING_PO = "missing_po"
+    LINE_AMOUNT = "line_amount"
+    SUBTOTAL = "subtotal"
+    INVOICE_TOTAL = "invoice_total"
 
 
 class ExceptionStatus(str, enum.Enum):
@@ -229,7 +232,7 @@ class ContractProductProfile(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
-    contract_id: Mapped[uuid.UUID] = mapped_column(
+    contract_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("contracts.id"), nullable=False
     )
     contract_line_id: Mapped[uuid.UUID] = mapped_column(
@@ -299,6 +302,7 @@ class ReconciliationException(Base):
     __table_args__ = (
         Index("ix_rec_tenant_status", "tenant_id", "status"),
         Index("ix_rec_tenant_invoice", "tenant_id", "invoice_id"),
+        Index("ix_rec_audit_run", "tenant_id", "audit_run_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -306,17 +310,20 @@ class ReconciliationException(Base):
     invoice_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("invoices.id"), nullable=False
     )
+    audit_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("reconciliation_audit_runs.id"), nullable=True
+    )
     invoice_line_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("invoice_line_items.id"), nullable=True
     )
-    contract_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("contracts.id"), nullable=False
+    contract_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("contracts.id"), nullable=True
     )
-    contract_version_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("contract_versions.id"), nullable=False
+    contract_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("contract_versions.id"), nullable=True
     )
-    contract_term_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("contract_terms_versioned.id"), nullable=False
+    contract_term_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("contract_terms_versioned.id"), nullable=True
     )
     po_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("purchase_orders.id"), nullable=True
@@ -332,6 +339,8 @@ class ReconciliationException(Base):
     expected_value: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
     billed_value: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
     variance_amount: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
+    measurement_variance: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
+    variance_unit: Mapped[str | None] = mapped_column(String(16), nullable=True)
     variance_pct: Mapped[float | None] = mapped_column(Numeric(9, 4), nullable=True)
     severity: Mapped[str] = mapped_column(String(16), nullable=False, default="medium")
     status: Mapped[ExceptionStatus] = mapped_column(
@@ -348,6 +357,38 @@ class ReconciliationException(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ReconciliationAuditRun(Base):
+    """Versioned point-in-time result for one deterministic invoice audit."""
+
+    __tablename__ = "reconciliation_audit_runs"
+    __table_args__ = (
+        Index("ix_recon_runs_invoice_created", "tenant_id", "invoice_id", "created_at"),
+        Index("ix_recon_runs_fingerprint", "tenant_id", "invoice_id", "input_fingerprint"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    invoice_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("invoices.id", ondelete="CASCADE"), nullable=False
+    )
+    input_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    rule_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="running")
+    review_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rule_results: Mapped[dict | list | None] = mapped_column(JSON, nullable=True)
+    exception_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_discrepancy_amount: Mapped[float] = mapped_column(
+        Numeric(14, 2), nullable=False, default=0
+    )
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
 
 
 class MaverickAlert(Base):

@@ -1,7 +1,11 @@
 'use client';
 
-import React, { FormEvent, useState } from 'react';
-import { DocumentDetail, InvoiceReviewCommitRequest } from '@/types';
+import React, { FormEvent, useEffect, useState } from 'react';
+import {
+    DocumentDetail,
+    InvoiceReviewCommitRequest,
+    InvoiceTermCandidatesResponse,
+} from '@/types';
 import { useApi } from '@/lib/api';
 import { invalidateDocumentDetail, invalidateDocumentLists } from '@/lib/documentDataCache';
 import { ExceptionDrawer } from './ExceptionDrawer';
@@ -196,6 +200,130 @@ function toRequest(form: InvoiceForm): InvoiceReviewCommitRequest {
     };
 }
 
+function CommercialTermMappingPanel({
+    invoiceId,
+    onMapped,
+}: {
+    invoiceId: string;
+    onMapped: () => void;
+}) {
+    const api = useApi();
+    const [candidateData, setCandidateData] = useState<InvoiceTermCandidatesResponse | null>(null);
+    const [contractId, setContractId] = useState('');
+    const [termSelections, setTermSelections] = useState<Record<string, string>>({});
+    const [loading, setLoading] = useState(true);
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+
+    useEffect(() => {
+        let active = true;
+        api.compliance.termCandidates(invoiceId)
+            .then((data) => {
+                if (!active) return;
+                setCandidateData(data);
+                setContractId(data.contracts[0]?.contract_id ?? '');
+            })
+            .catch((caught) => {
+                if (active) setError(caught instanceof Error ? caught.message : 'Unable to load contract terms.');
+            })
+            .finally(() => {
+                if (active) setLoading(false);
+            });
+        return () => {
+            active = false;
+        };
+    }, [api, invoiceId]);
+
+    const selectedContract = candidateData?.contracts.find((contract) => contract.contract_id === contractId);
+    const allLinesMapped = Boolean(
+        candidateData?.lines.length && candidateData.lines.every((line) => termSelections[line.invoice_line_id])
+    );
+
+    const submitMappings = async () => {
+        if (!candidateData || !selectedContract || !allLinesMapped) return;
+        setSaving(true);
+        setError(null);
+        try {
+            await api.compliance.mapTerms(invoiceId, {
+                contract_id: selectedContract.contract_id,
+                line_mappings: candidateData.lines.map((line) => ({
+                    invoice_line_id: line.invoice_line_id,
+                    contract_term_id: termSelections[line.invoice_line_id],
+                })),
+            });
+            onMapped();
+        } catch (caught) {
+            setError(caught instanceof Error ? caught.message : 'Unable to save contract mappings.');
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    return (
+        <div style={{ marginTop: '12px', padding: '12px', border: '1px solid var(--color-warning-border)', borderRadius: 'var(--radius-md)', background: '#FFFFFF' }}>
+            <h3 style={{ margin: '0 0 5px', color: 'var(--text-primary)', fontSize: '13px' }}>Map invoice lines to contract terms</h3>
+            <p style={{ margin: '0 0 10px', color: 'var(--text-secondary)', fontSize: '12px', lineHeight: 1.45 }}>
+                Choose the agreement and the effective pricing term for each line. The audit will rerun with these selections recorded.
+            </p>
+            {loading ? (
+                <p style={{ margin: 0, color: 'var(--text-muted)', fontSize: '12px' }}>Loading effective agreements…</p>
+            ) : candidateData?.contracts.length ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: '5px', color: 'var(--text-secondary)', fontSize: '12px', fontWeight: 600 }}>
+                        Agreement
+                        <select
+                            value={contractId}
+                            onChange={(event) => {
+                                setContractId(event.target.value);
+                                setTermSelections({});
+                            }}
+                            style={inputStyle}
+                        >
+                            {candidateData.contracts.map((contract) => (
+                                <option key={contract.contract_id} value={contract.contract_id}>
+                                    {contract.contract_number}{contract.title ? ` · ${contract.title}` : ''}
+                                </option>
+                            ))}
+                        </select>
+                    </label>
+                    {candidateData.lines.map((line) => (
+                        <label key={line.invoice_line_id} style={{ display: 'flex', flexDirection: 'column', gap: '5px', color: 'var(--text-secondary)', fontSize: '12px', fontWeight: 600 }}>
+                            Line {line.line_no}: {line.description}
+                            <select
+                                value={termSelections[line.invoice_line_id] ?? ''}
+                                onChange={(event) => setTermSelections((current) => ({ ...current, [line.invoice_line_id]: event.target.value }))}
+                                style={inputStyle}
+                            >
+                                <option value="">Select an effective term</option>
+                                {(selectedContract?.terms ?? []).map((term) => (
+                                    <option key={term.term_id} value={term.term_id}>
+                                        {term.description || term.product_code || `Term ${term.line_no}`} · {term.currency} {term.unit_price.toFixed(2)}
+                                        {term.discount_pct ? ` · ${term.discount_pct}% discount` : ''}
+                                        {term.qty_min != null || term.qty_max != null ? ` · ${term.qty_min ?? '−'} to ${term.qty_max ?? '∞'} units` : ''}
+                                    </option>
+                                ))}
+                            </select>
+                        </label>
+                    ))}
+                    {error && <p role="alert" style={{ margin: 0, color: 'var(--color-danger)', fontSize: '12px' }}>{error}</p>}
+                    <button
+                        type="button"
+                        disabled={!allLinesMapped || saving}
+                        onClick={() => void submitMappings()}
+                        style={{ alignSelf: 'flex-start', padding: '8px 12px', border: 0, borderRadius: 'var(--radius-sm)', background: 'var(--color-brand)', color: '#FFFFFF', fontSize: '12px', fontWeight: 700, cursor: allLinesMapped && !saving ? 'pointer' : 'not-allowed', opacity: allLinesMapped && !saving ? 1 : 0.55 }}
+                    >
+                        {saving ? 'Saving mapping…' : 'Save mapping and rerun audit'}
+                    </button>
+                </div>
+            ) : (
+                <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '12px' }}>
+                    No effective contract terms are available. Upload or verify the agreement, then return to this invoice.
+                </p>
+            )}
+        </div>
+    );
+}
+
 /**
  * Human-in-the-loop review for low-confidence invoice extractions.
  *
@@ -258,9 +386,14 @@ export function InvoiceReviewPanel({
                         </p>
                     )}
                     {review?.commercial_match_required && (
-                        <p role="alert" style={{ margin: '10px 0 0', padding: '10px 12px', borderRadius: 'var(--radius-md)', background: 'var(--color-warning-subtle)', color: 'var(--color-warning)', fontSize: '12px', lineHeight: 1.5 }}>
-                            Contract matching needs review: {review.reason || 'No unique effective contract term matched this invoice.'}
-                        </p>
+                        <>
+                            <p role="alert" style={{ margin: '10px 0 0', padding: '10px 12px', borderRadius: 'var(--radius-md)', background: 'var(--color-warning-subtle)', color: 'var(--color-warning)', fontSize: '12px', lineHeight: 1.5 }}>
+                                Contract matching needs review: {review.reason || 'No unique effective contract term matched this invoice.'}
+                            </p>
+                            {review.invoice_id && (
+                                <CommercialTermMappingPanel invoiceId={review.invoice_id} onMapped={onCommitted} />
+                            )}
+                        </>
                     )}
                 </div>
             </section>

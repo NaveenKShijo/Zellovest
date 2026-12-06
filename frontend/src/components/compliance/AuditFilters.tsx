@@ -100,6 +100,11 @@ export function AuditFilters({
             <option value="discount">Discount Omission</option>
             <option value="tax">Tax Exemption</option>
             <option value="date">Date Window Mismatch</option>
+            <option value="freight">Freight Surcharge</option>
+            <option value="payment_term">Payment Term Mismatch</option>
+            <option value="line_amount">Line Amount Mismatch</option>
+            <option value="subtotal">Subtotal Mismatch</option>
+            <option value="invoice_total">Invoice Total Mismatch</option>
           </select>
         </div>
 

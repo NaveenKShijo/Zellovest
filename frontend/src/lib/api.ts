@@ -21,6 +21,9 @@ import {
   ContractReviewCommitResponse,
   InvoiceReviewCommitRequest,
   InvoiceReviewCommitResponse,
+  InvoiceTermCandidatesResponse,
+  InvoiceTermMappingRequest,
+  InvoiceTermMappingResponse,
   AskAIResponse,
   AskAIStreamEvent,
   ConversationListResponse,
@@ -619,6 +622,18 @@ export function useApi() {
         }>(`/v1/compliance/invoices/${invoiceId}/reconcile?force=${force}`, {
           method: 'POST',
         }),
+      termCandidates: (invoiceId: string) =>
+        request<InvoiceTermCandidatesResponse>(
+          `/v1/compliance/invoices/${invoiceId}/term-candidates`
+        ),
+      mapTerms: (invoiceId: string, data: InvoiceTermMappingRequest) =>
+        request<InvoiceTermMappingResponse>(
+          `/v1/compliance/invoices/${invoiceId}/term-mapping`,
+          {
+            method: 'POST',
+            body: JSON.stringify(data),
+          }
+        ),
       purgeOrphans: (tenantId?: string) => {
         const query = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
         return request<{

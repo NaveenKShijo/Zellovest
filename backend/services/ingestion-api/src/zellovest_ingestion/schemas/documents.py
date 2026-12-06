@@ -172,6 +172,7 @@ class ContractTermReviewInput(BaseModel):
     effective_to: date | None = None
     contract_line_id: UUID | None = None
     escalation_pct: Decimal | None = Field(default=None, ge=0, le=100)
+    escalation_mode: str = Field(default="cap", pattern="^(cap|fixed)$")
     payment_terms: str | None = None
     freight_terms: str | None = None
     tax_rule: str | None = None

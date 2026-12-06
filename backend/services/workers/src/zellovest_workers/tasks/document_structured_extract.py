@@ -46,6 +46,7 @@ _EXTRACTABLE_TYPES = frozenset(
 
 
 def _invoice_prompt(text: str, filename: str) -> str:
+    """Return the structured extraction prompt for invoice documents."""
     return f"""\
 You extract structured invoice data from OCR'd document text. Return ONLY a
 JSON object with this exact shape:
@@ -85,6 +86,7 @@ Extracted text (first 8000 chars):
 
 
 def _po_prompt(text: str, filename: str) -> str:
+    """Return the structured extraction prompt for purchase orders."""
     return f"""\
 You extract structured purchase-order data from OCR'd document text. Return ONLY a
 JSON object with this exact shape:
@@ -122,6 +124,7 @@ Extracted text (first 8000 chars):
 
 
 def _contract_prompt(text: str, filename: str) -> str:
+    """Return the structured extraction prompt for contracts and amendments."""
     return f"""\
 You extract structured contract data from OCR'd document text. Return ONLY a
 JSON object with this exact shape:
@@ -150,6 +153,7 @@ JSON object with this exact shape:
       "payment_terms": "<string or null>",
       "freight_terms": "<string or null>",
       "escalation_pct": <number or null>,
+      "escalation_mode": "<cap|fixed or null; whether escalation is a ceiling or required price>",
       "effective_from": "<ISO-8601 date, required>",
       "effective_to": "<ISO-8601 date or null>"
     }}

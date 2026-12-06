@@ -7,12 +7,33 @@ export type RenewalBadgeUrgency = '30d' | '60d' | '90d' | '120d' | 'future';
 
 // 1. AP Audit & Continuous Pre-Payment Reconciliation
 export interface APAuditKPIs {
-  unbilled_exposure_total: number;
-  open_exceptions_count: number;
-  duplicate_billing_detected_total: number;
-  rate_variance_detected_total: number;
-  pending_audit_reviews_count: number;
+  totalInvoicedAmount: number;
+  flaggedDiscrepancyAmount: number;
+  totalInvoicesCount: number;
+  cleanInvoicesCount: number;
+  exceptionInvoicesCount: number;
+  auditedInvoicesCount?: number;
+  unreconciledInvoicesCount: number;
+  needsReviewInvoicesCount?: number;
+  blockedInvoicesCount?: number;
+  failedAuditsCount?: number;
+  cleanRatePct: number;
 }
+
+export type ExceptionRuleType =
+  | 'price'
+  | 'quantity'
+  | 'date'
+  | 'discount'
+  | 'tax'
+  | 'freight'
+  | 'payment_term'
+  | 'missing_po'
+  | 'line_amount'
+  | 'subtotal'
+  | 'invoice_total';
+
+export type AuditExceptionStatus = 'open' | 'acknowledged' | 'resolved' | 'dismissed';
 
 export type ExceptionType =
   | 'RATE_VARIANCE'
@@ -24,23 +45,51 @@ export type ExceptionType =
 
 export type ExceptionSeverity = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
 
+export interface ReconciliationLineItem {
+  id: string;
+  lineNumber: number;
+  productCode?: string | null;
+  description: string;
+  billedUnitPrice: number;
+  contractedUnitPrice: number;
+  billedQuantity: number;
+  tierMinQuantity?: number | null;
+  tierMaxQuantity?: number | null;
+  varianceAmount: number;
+  extendedVarianceAmount?: number;
+  measurementVariance?: number | null;
+  varianceUnit?: string | null;
+  variancePct?: number | null;
+  rule: ExceptionRuleType;
+  explanation: string;
+}
+
 export interface ReconciliationItem {
   id: string;
-  invoice_id: string;
-  invoice_number: string;
-  vendor_id: string;
-  vendor_name: string;
-  contract_id?: string | null;
-  contract_number?: string | null;
-  exception_type: ExceptionType;
-  severity: ExceptionSeverity;
-  amount_in_dispute: number;
-  confidence_score: number;
-  flagged_at: string;
-  status: 'OPEN' | 'INVESTIGATING' | 'RESOLVED' | 'DISMISSED';
-  evidence_excerpt?: string | null;
-  rule_id: string;
-  assigned_to?: string | null;
+  invoiceId: string;
+  invoiceNumber: string;
+  vendorId: string;
+  vendorName: string;
+  invoiceDate: string;
+  dueDate?: string | null;
+  totalAmount: number;
+  currency: string;
+  discrepancyAmount: number;
+  measurementVariance?: number | null;
+  varianceUnit?: string | null;
+  primaryRule: ExceptionRuleType;
+  ruleLabel: string;
+  severity: string;
+  status: AuditExceptionStatus;
+  contractId?: string | null;
+  contractNumber?: string | null;
+  contractTitle?: string | null;
+  poNumber?: string | null;
+  poId?: string | null;
+  detectedAt: string;
+  resolvedAt?: string | null;
+  investigationReason: string;
+  lineItemsComparison: ReconciliationLineItem[];
 }
 
 // 2. Off-Contract & Maverick Spend Intelligence

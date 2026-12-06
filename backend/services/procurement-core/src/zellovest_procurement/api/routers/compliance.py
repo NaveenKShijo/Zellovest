@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from zellovest_procurement.api.deps import get_db_session, get_optional_user
@@ -19,6 +18,9 @@ from zellovest_procurement.schemas.compliance import (
     ReconciliationExceptionItem,
     ReconciliationExceptionListResponse,
     ReconcileInvoiceResponse,
+    InvoiceTermCandidatesResponse,
+    InvoiceTermMappingRequest,
+    InvoiceTermMappingResponse,
     UpdateExceptionStatusRequest,
 )
 from zellovest_shared.db.models import (
@@ -29,6 +31,7 @@ from zellovest_shared.db.models import (
     Document as DocumentRow,
     ExceptionRule,
     ExceptionStatus,
+    ExtractionArtifact,
     Invoice as InvoiceRow,
     InvoiceLineItem as InvoiceLineRow,
     POLineItem as POLineItemRow,
@@ -38,6 +41,11 @@ from zellovest_shared.db.models import (
     Vendor as VendorRow,
 )
 from zellovest_shared.logging_conf import get_logger
+from zellovest_shared.pricing import normalize_text, term_effective_on
+from zellovest_procurement.services.ap_reconciliation import (
+    current_audit_recovery,
+    is_current_exception,
+)
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/compliance", tags=["compliance"])
@@ -51,7 +59,20 @@ RULE_LABELS: dict[str, str] = {
     "freight": "Freight Surcharge",
     "date": "Date Window Mismatch",
     "payment_term": "Payment Term Mismatch",
+    "line_amount": "Line Amount Mismatch",
+    "subtotal": "Subtotal Mismatch",
+    "invoice_total": "Invoice Total Mismatch",
 }
+
+RECOVERABLE_RULES = (
+    ExceptionRule.PRICE,
+    ExceptionRule.DISCOUNT,
+    ExceptionRule.TAX,
+    ExceptionRule.FREIGHT,
+    ExceptionRule.LINE_AMOUNT,
+    ExceptionRule.SUBTOTAL,
+    ExceptionRule.INVOICE_TOTAL,
+)
 
 
 def _rule_explanation(
@@ -72,6 +93,12 @@ def _rule_explanation(
         return f"Freight fee of ${b_val:,.2f} billed on FOB Destination / freight-included contract terms."
     if rule_key == "payment_term":
         return f"Payment term mismatch: invoice demands payment in {int(b_val)} days vs contracted {int(e_val)} days."
+    if rule_key == "line_amount":
+        return f"Line total of ${b_val:,.2f} differs from quantity × unit price (${e_val:,.2f})."
+    if rule_key == "subtotal":
+        return f"Invoice subtotal of ${b_val:,.2f} differs from line totals of ${e_val:,.2f}."
+    if rule_key == "invoice_total":
+        return f"Invoice total of ${b_val:,.2f} differs from subtotal, tax, and recorded adjustments (${e_val:,.2f})."
     if rule_key == "date":
         return "Invoice date falls outside the active contractual term window."
     if rule_key == "tax":
@@ -105,29 +132,94 @@ async def get_compliance_kpis(
     total_invoiced = float(total_invoiced_raw or 0)
     total_invoices = int(total_invoices_raw or 0)
 
-    # Invoices that have been audited by the AP audit engine
+    state_counts = await session.execute(
+        select(
+            func.count(InvoiceRow.id).filter(InvoiceRow.reconciliation_status == "needs_review"),
+            func.count(InvoiceRow.id).filter(InvoiceRow.reconciliation_status == "blocked"),
+            func.count(InvoiceRow.id).filter(InvoiceRow.reconciliation_status == "failed"),
+        ).where(InvoiceRow.tenant_id == active_tenant)
+    )
+    needs_review_count, blocked_count, failed_count = state_counts.one()
+
+    # Only fully evaluated runs count as audited; blocked and review runs remain open work.
     audited_count_stmt = select(func.count(InvoiceRow.id)).where(
         InvoiceRow.tenant_id == active_tenant,
-        func.json_extract_path_text(InvoiceRow.extra, "commercial_reconciled_at").is_not(None),
+        InvoiceRow.reconciliation_status == "completed",
     )
     audited_invoices_count = (await session.scalar(audited_count_stmt)) or 0
 
     # Active discrepancy amount & flagged invoice count
+    current_exception = or_(
+        ExceptionRow.audit_run_id == InvoiceRow.current_reconciliation_run_id,
+        and_(
+            InvoiceRow.current_reconciliation_run_id.is_(None),
+            ExceptionRow.audit_run_id.is_(None),
+        ),
+    )
     exc_stats = await session.execute(
         select(
-            func.coalesce(func.sum(func.abs(ExceptionRow.variance_amount)), 0),
             func.count(func.distinct(ExceptionRow.invoice_id)),
-        ).where(
+            func.count(func.distinct(ExceptionRow.invoice_id)).filter(
+                InvoiceRow.reconciliation_status == "completed"
+            ),
+        )
+        .join(InvoiceRow, InvoiceRow.id == ExceptionRow.invoice_id)
+        .where(
             ExceptionRow.tenant_id == active_tenant,
             ExceptionRow.status.in_([ExceptionStatus.OPEN, ExceptionStatus.ACKNOWLEDGED]),
+            InvoiceRow.tenant_id == active_tenant,
+            current_exception,
         )
     )
-    discrepancy_amount_raw, exception_invoices_count_raw = exc_stats.one()
-    flagged_discrepancy = float(discrepancy_amount_raw or 0)
+    exception_invoices_count_raw, completed_exception_count_raw = exc_stats.one()
     exception_invoices_count = int(exception_invoices_count_raw or 0)
 
-    # Clean = audited invoices with 0 open/acknowledged exceptions
-    clean_invoices_count = max(0, audited_invoices_count - exception_invoices_count)
+    # Calculate exposure from the signed amount chain, grouped by invoice.
+    # This nets header arithmetic findings against each other before the KPI
+    # reports potential cash recovery.
+    active_findings = case(
+        (
+            ExceptionRow.status.in_([ExceptionStatus.OPEN, ExceptionStatus.ACKNOWLEDGED]),
+            1,
+        ),
+        else_=0,
+    )
+    signed_exposure = case(
+        (
+            ExceptionRow.rule_type.in_(RECOVERABLE_RULES),
+            func.coalesce(ExceptionRow.variance_amount, 0),
+        ),
+        else_=0,
+    )
+    exposure_by_invoice = (
+        select(
+            ExceptionRow.invoice_id.label("invoice_id"),
+            func.sum(signed_exposure).label("net_exposure"),
+            func.sum(active_findings).label("active_finding_count"),
+        )
+        .join(InvoiceRow, InvoiceRow.id == ExceptionRow.invoice_id)
+        .where(ExceptionRow.tenant_id == active_tenant, current_exception)
+        .group_by(ExceptionRow.invoice_id)
+        .having(func.sum(active_findings) > 0)
+        .subquery()
+    )
+    discrepancy_amount_raw = await session.scalar(
+        select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (exposure_by_invoice.c.net_exposure > 0, exposure_by_invoice.c.net_exposure),
+                        else_=0,
+                    )
+                ),
+                0,
+            )
+        )
+    )
+    flagged_discrepancy = float(discrepancy_amount_raw or 0)
+
+    # Clean = completed audits with no current open/acknowledged exceptions.
+    clean_invoices_count = max(0, audited_invoices_count - int(completed_exception_count_raw or 0))
     unreconciled_invoices_count = max(0, total_invoices - audited_invoices_count)
 
     clean_rate = (
@@ -142,7 +234,11 @@ async def get_compliance_kpis(
         total_invoices_count=total_invoices,
         clean_invoices_count=clean_invoices_count,
         exception_invoices_count=exception_invoices_count,
+        audited_invoices_count=audited_invoices_count,
         unreconciled_invoices_count=unreconciled_invoices_count,
+        needs_review_invoices_count=int(needs_review_count or 0),
+        blocked_invoices_count=int(blocked_count or 0),
+        failed_audits_count=int(failed_count or 0),
         clean_rate_pct=clean_rate,
     )
 
@@ -177,7 +273,16 @@ async def list_reconciliation_exceptions(
             PurchaseOrderRow,
             PurchaseOrderRow.id == func.coalesce(ExceptionRow.po_id, InvoiceRow.po_id),
         )
-        .where(ExceptionRow.tenant_id == active_tenant)
+        .where(
+            ExceptionRow.tenant_id == active_tenant,
+            or_(
+                ExceptionRow.audit_run_id == InvoiceRow.current_reconciliation_run_id,
+                and_(
+                    InvoiceRow.current_reconciliation_run_id.is_(None),
+                    ExceptionRow.audit_run_id.is_(None),
+                ),
+            ),
+        )
     )
 
     if rule_type and rule_type.lower() != "all":
@@ -213,6 +318,35 @@ async def list_reconciliation_exceptions(
     query = query.offset((page - 1) * page_size).limit(page_size)
     rows = (await session.execute(query)).all()
 
+    invoice_line_ids = {exc.invoice_line_id for exc, *_ in rows if exc.invoice_line_id}
+    contract_term_ids = {exc.contract_term_id for exc, *_ in rows if exc.contract_term_id}
+    invoice_lines_by_id: dict[UUID, InvoiceLineRow] = {}
+    if invoice_line_ids:
+        invoice_lines_by_id = {
+            line.id: line
+            for line in (
+                await session.scalars(
+                    select(InvoiceLineRow).where(
+                        InvoiceLineRow.tenant_id == active_tenant,
+                        InvoiceLineRow.id.in_(invoice_line_ids),
+                    )
+                )
+            ).all()
+        }
+    contract_terms_by_id: dict[UUID, ContractTermRow] = {}
+    if contract_term_ids:
+        contract_terms_by_id = {
+            term.id: term
+            for term in (
+                await session.scalars(
+                    select(ContractTermRow).where(
+                        ContractTermRow.tenant_id == active_tenant,
+                        ContractTermRow.id.in_(contract_term_ids),
+                    )
+                )
+            ).all()
+        }
+
     items: list[ReconciliationExceptionItem] = []
     for exc, inv, vendor, contract, po in rows:
         rule_key = exc.rule_type.value if hasattr(exc.rule_type, "value") else str(exc.rule_type)
@@ -220,16 +354,8 @@ async def list_reconciliation_exceptions(
 
         # Load linked or fallback comparison line items
         line_items_comparison: list[LineItemComparisonItem] = []
-        inv_line = (
-            await session.get(InvoiceLineRow, exc.invoice_line_id)
-            if exc.invoice_line_id
-            else None
-        )
-        contract_term = (
-            await session.get(ContractTermRow, exc.contract_term_id)
-            if exc.contract_term_id
-            else None
-        )
+        inv_line = invoice_lines_by_id.get(exc.invoice_line_id)
+        contract_term = contract_terms_by_id.get(exc.contract_term_id)
 
         reason = _rule_explanation(
             rule_key=rule_key,
@@ -241,18 +367,36 @@ async def list_reconciliation_exceptions(
 
         if inv_line:
             # Concrete billed line item exists
-            contracted_price = (
-                float(exc.expected_value)
-                if exc.expected_value is not None
-                else float(contract_term.unit_price if contract_term else 0.0)
+            if rule_key in {"quantity", "payment_term"}:
+                contracted_price = float(exc.expected_value or 0.0)
+                billed_price = float(exc.billed_value or 0.0)
+            elif rule_key in {"line_amount", "tax", "freight"}:
+                contracted_price = float(exc.expected_value or 0.0)
+                billed_price = float(exc.billed_value or 0.0)
+            elif rule_key == "date":
+                billed_price = float(inv_line.unit_price)
+                contracted_price = float(contract_term.unit_price if contract_term else inv_line.unit_price)
+            else:
+                contracted_price = (
+                    float(exc.expected_value)
+                    if exc.expected_value is not None
+                    else float(contract_term.unit_price if contract_term else 0.0)
+                )
+                billed_price = (
+                    float(exc.billed_value)
+                    if exc.billed_value is not None
+                    else float(inv_line.unit_price)
+                )
+            unit_variance = (
+                0.0 if rule_key == "date" else round(billed_price - contracted_price, 2)
             )
-            billed_price = (
-                float(exc.billed_value)
-                if exc.billed_value is not None
-                else float(inv_line.unit_price)
+            extended_var = (
+                float(exc.measurement_variance)
+                if exc.measurement_variance is not None
+                else float(exc.variance_amount)
+                if exc.variance_amount is not None
+                else round(unit_variance * float(inv_line.quantity), 2)
             )
-            unit_variance = round(billed_price - contracted_price, 2)
-            extended_var = float(exc.variance_amount) if exc.variance_amount is not None else round(unit_variance * float(inv_line.quantity), 2)
 
             line_items_comparison.append(
                 LineItemComparisonItem(
@@ -267,6 +411,12 @@ async def list_reconciliation_exceptions(
                     tier_max_quantity=float(contract_term.qty_max) if (contract_term and contract_term.qty_max) else None,
                     variance_amount=unit_variance,
                     extended_variance_amount=extended_var,
+                    measurement_variance=(
+                        float(exc.measurement_variance)
+                        if exc.measurement_variance is not None
+                        else None
+                    ),
+                    variance_unit=exc.variance_unit,
                     variance_pct=exc.variance_pct,
                     rule=rule_key,
                     explanation=reason,
@@ -291,6 +441,12 @@ async def list_reconciliation_exceptions(
                     tier_max_quantity=float(contract_term.qty_max) if (contract_term and contract_term.qty_max) else None,
                     variance_amount=round(billed_val - expected_val, 2),
                     extended_variance_amount=extended_var,
+                    measurement_variance=(
+                        float(exc.measurement_variance)
+                        if exc.measurement_variance is not None
+                        else None
+                    ),
+                    variance_unit=exc.variance_unit,
                     variance_pct=exc.variance_pct,
                     rule=rule_key,
                     explanation=reason,
@@ -308,14 +464,22 @@ async def list_reconciliation_exceptions(
                 due_date=inv.due_date.date().isoformat() if inv.due_date else None,
                 total_amount=float(inv.total_amount),
                 currency=inv.currency,
-                discrepancy_amount=float(exc.variance_amount or 0),
+                discrepancy_amount=(
+                    float(exc.variance_amount) if exc.variance_amount is not None else None
+                ),
+                measurement_variance=(
+                    float(exc.measurement_variance)
+                    if exc.measurement_variance is not None
+                    else None
+                ),
+                variance_unit=exc.variance_unit,
                 primary_rule=rule_key,
                 rule_label=label,
                 severity=exc.severity,
                 status=exc.status.value if hasattr(exc.status, "value") else str(exc.status),
-                contract_id=contract.id if contract else exc.contract_id,
-                contract_number=contract.contract_number if contract else "MSA-UNKNOWN",
-                contract_title=contract.title if contract else "Master Agreement",
+                contract_id=contract.id if contract else None,
+                contract_number=contract.contract_number if contract else None,
+                contract_title=contract.title if contract else None,
                 po_number=po.po_number if po else None,
                 detected_at=exc.detected_at,
                 investigation_reason=reason,
@@ -352,6 +516,20 @@ async def update_exception_status(
     if exception_record is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Exception not found.")
 
+    invoice_record = await session.scalar(
+        select(InvoiceRow).where(
+            InvoiceRow.id == exception_record.invoice_id,
+            InvoiceRow.tenant_id == active_tenant,
+        )
+    )
+    if invoice_record is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found.")
+    if not is_current_exception(invoice_record, exception_record):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This finding belongs to a superseded audit run and is preserved as history.",
+        )
+
     valid_statuses = {"open", "acknowledged", "resolved", "dismissed"}
     if body.status not in valid_statuses:
         raise HTTPException(
@@ -365,21 +543,7 @@ async def update_exception_status(
     else:
         exception_record.resolved_at = None
 
-    # Check if all exceptions on this invoice are resolved/dismissed for active_tenant
-    remaining_open = (
-        await session.scalar(
-            select(func.count(ExceptionRow.id)).where(
-                ExceptionRow.invoice_id == exception_record.invoice_id,
-                ExceptionRow.tenant_id == active_tenant,
-                ExceptionRow.status.in_([ExceptionStatus.OPEN, ExceptionStatus.ACKNOWLEDGED]),
-            )
-        )
-        or 0
-    )
-    if remaining_open == 0:
-        inv = await session.get(InvoiceRow, exception_record.invoice_id)
-        if inv:
-            inv.status = "approved"
+    # Payment approval remains controlled by the invoice workflow, not by audit triage.
 
     # Sync linked decision packet and auto-stage potential recovery on resolution
     from zellovest_shared.db.intelligence import (
@@ -389,7 +553,6 @@ async def update_exception_status(
         SavingsStatus,
     )
     from zellovest_shared.decision_packets import ENTITY_EXCEPTION, STATUS_ACTIONED, STATUS_DISMISSED, STATUS_PENDING_REVIEW
-    from zellovest_shared.pricing import to_decimal
 
     packet = await session.scalar(
         select(DecisionPacket).where(
@@ -409,35 +572,344 @@ async def update_exception_status(
         packet.actioned_by_user_id = user.id if user else None
         packet.actioned_at = datetime.now(UTC) if body.status != "open" else None
 
-    if body.status == "resolved" and exception_record.variance_amount:
-        variance_val = abs(to_decimal(exception_record.variance_amount))
-        if variance_val > Decimal("0"):
+    if body.status == "resolved":
+        recovery = await current_audit_recovery(
+            session,
+            tenant_id=active_tenant,
+            invoice=invoice_record,
+            trigger_exception=exception_record,
+        )
+        if recovery is not None:
+            source_id, exposure = recovery
             existing_saving = await session.scalar(
                 select(SavingsLedgerEntry).where(
                     SavingsLedgerEntry.tenant_id == active_tenant,
-                    SavingsLedgerEntry.source_type == "overbill",
-                    SavingsLedgerEntry.source_id == exception_record.id,
+                    SavingsLedgerEntry.source_type == "overbill_audit",
+                    SavingsLedgerEntry.source_id == source_id,
                 )
             )
             if existing_saving is None:
-                inv_row = await session.get(InvoiceRow, exception_record.invoice_id)
                 session.add(
                     SavingsLedgerEntry(
                         tenant_id=active_tenant,
-                        vendor_id=inv_row.vendor_id if inv_row else None,
-                        source_type="overbill",
-                        source_id=exception_record.id,
-                        amount=variance_val.quantize(Decimal("0.01")),
-                        currency=inv_row.currency if inv_row else "USD",
+                        vendor_id=invoice_record.vendor_id,
+                        source_type="overbill_audit",
+                        source_id=source_id,
+                        amount=exposure,
+                        currency=invoice_record.currency,
                         kind=SavingsKind.HARD_CASH,
                         status=SavingsStatus.POTENTIAL,
-                        notes="Auto-staged upon AP audit exception resolution.",
+                        notes="Net supported exposure from the resolved AP audit run.",
                     )
                 )
 
     await session.commit()
     logger.info("exception_status_updated", exception_id=str(exception_id), new_status=body.status)
     return {"status": "ok", "exception_id": str(exception_id), "new_status": body.status}
+
+
+@router.get(
+    "/invoices/{invoice_id}/term-candidates",
+    response_model=InvoiceTermCandidatesResponse,
+)
+async def get_invoice_term_candidates(
+    invoice_id: UUID,
+    user: User | None = Depends(get_optional_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> InvoiceTermCandidatesResponse:
+    """Return effective commercial terms for reviewer resolution of invoice lines."""
+    active_tenant = user.tenant_id if user else "default-org"
+    invoice = await session.scalar(
+        select(InvoiceRow).where(
+            InvoiceRow.id == invoice_id,
+            InvoiceRow.tenant_id == active_tenant,
+        )
+    )
+    if invoice is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found.")
+    invoice_date = invoice.invoice_date.date()
+    lines = (
+        await session.scalars(
+            select(InvoiceLineRow)
+            .where(
+                InvoiceLineRow.tenant_id == active_tenant,
+                InvoiceLineRow.invoice_id == invoice.id,
+            )
+            .order_by(InvoiceLineRow.line_no)
+        )
+    ).all()
+    contract_query = select(ContractRow).where(
+        ContractRow.tenant_id == active_tenant,
+        ContractRow.vendor_id == invoice.vendor_id,
+    )
+    invoice_metadata = dict(invoice.extra or {})
+    if invoice.contract_id is not None and invoice_metadata.get("contract_link_source") != "audit_inferred":
+        contract_query = contract_query.where(ContractRow.id == invoice.contract_id)
+    elif invoice.po_id is not None:
+        po = await session.scalar(
+            select(PurchaseOrderRow).where(
+                PurchaseOrderRow.id == invoice.po_id,
+                PurchaseOrderRow.tenant_id == active_tenant,
+            )
+        )
+        if po is not None and po.contract_id is not None:
+            contract_query = contract_query.where(ContractRow.id == po.contract_id)
+    contracts = (await session.scalars(contract_query.order_by(ContractRow.contract_number))).all()
+    terms_by_contract: dict[UUID, list[ContractTermRow]] = {}
+    if contracts:
+        contracts_by_id = {contract.id: contract for contract in contracts}
+        term_rows = (
+            await session.execute(
+                select(ContractTermRow, ContractVersionRow)
+                .join(
+                    ContractVersionRow,
+                    ContractVersionRow.id == ContractTermRow.contract_version_id,
+                )
+                .where(
+                    ContractTermRow.tenant_id == active_tenant,
+                    ContractTermRow.contract_id.in_(list(contracts_by_id)),
+                )
+                .order_by(
+                    ContractTermRow.contract_id,
+                    ContractTermRow.line_no,
+                    ContractTermRow.effective_from,
+                )
+            )
+        ).all()
+        for term, version in term_rows:
+            term_contract = contracts_by_id[term.contract_id]
+            if term_effective_on(term, invoice_date, version=version, contract=term_contract):
+                terms_by_contract.setdefault(term.contract_id, []).append(term)
+    result_contracts = []
+    for contract in contracts:
+        terms = terms_by_contract.get(contract.id, [])
+        result_contracts.append(
+            {
+                "contract_id": contract.id,
+                "contract_number": contract.contract_number,
+                "title": contract.title,
+                "terms": [
+                    {
+                        "term_id": term.id,
+                        "line_no": term.line_no,
+                        "product_code": term.product_code,
+                        "description": term.description,
+                        "unit_price": float(term.unit_price),
+                        "currency": term.currency,
+                        "qty_min": float(term.qty_min) if term.qty_min is not None else None,
+                        "qty_max": float(term.qty_max) if term.qty_max is not None else None,
+                        "discount_pct": float(term.discount_pct)
+                        if term.discount_pct is not None
+                        else None,
+                        "effective_from": term.effective_from.isoformat(),
+                        "effective_to": term.effective_to.isoformat()
+                        if term.effective_to
+                        else None,
+                    }
+                    for term in terms
+                ],
+            }
+        )
+    return InvoiceTermCandidatesResponse(
+        invoice_id=invoice.id,
+        invoice_date=invoice_date.isoformat(),
+        lines=[
+            {
+                "invoice_line_id": line.id,
+                "line_no": line.line_no,
+                "product_code": line.product_code,
+                "description": line.description,
+                "quantity": float(line.quantity),
+                "unit_price": float(line.unit_price),
+                "total": float(line.total),
+            }
+            for line in lines
+        ],
+        contracts=result_contracts,
+    )
+
+
+@router.post(
+    "/invoices/{invoice_id}/term-mapping",
+    response_model=InvoiceTermMappingResponse,
+)
+async def map_invoice_terms(
+    invoice_id: UUID,
+    body: InvoiceTermMappingRequest,
+    user: User | None = Depends(get_optional_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> InvoiceTermMappingResponse:
+    """Record reviewer-selected terms, supersede the current result, and queue a new run."""
+    active_tenant = user.tenant_id if user else "default-org"
+    invoice = await session.scalar(
+        select(InvoiceRow)
+        .where(InvoiceRow.id == invoice_id, InvoiceRow.tenant_id == active_tenant)
+        .with_for_update()
+    )
+    if invoice is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invoice not found.")
+    contract = await session.scalar(
+        select(ContractRow).where(
+            ContractRow.id == body.contract_id,
+            ContractRow.tenant_id == active_tenant,
+            ContractRow.vendor_id == invoice.vendor_id,
+        )
+    )
+    if contract is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Selected agreement does not belong to this invoice vendor.",
+        )
+    metadata = dict(invoice.extra or {})
+    if (
+        invoice.contract_id is not None
+        and invoice.contract_id != contract.id
+        and metadata.get("contract_link_source") != "audit_inferred"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The invoice already has a verified agreement link; update that link before mapping terms.",
+        )
+    if invoice.po_id is not None:
+        po = await session.scalar(
+            select(PurchaseOrderRow).where(
+                PurchaseOrderRow.id == invoice.po_id,
+                PurchaseOrderRow.tenant_id == active_tenant,
+            )
+        )
+        if po is not None and po.contract_id is not None and po.contract_id != contract.id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="The selected agreement differs from the agreement linked to the purchase order.",
+            )
+
+    line_ids = [mapping.invoice_line_id for mapping in body.line_mappings]
+    invoice_lines = (
+        await session.scalars(
+            select(InvoiceLineRow).where(
+                InvoiceLineRow.tenant_id == active_tenant,
+                InvoiceLineRow.invoice_id == invoice.id,
+                InvoiceLineRow.id.in_(line_ids),
+            )
+        )
+    ).all()
+    if len(invoice_lines) != len(line_ids):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="One or more selected invoice lines do not belong to this invoice.",
+        )
+    term_ids = [mapping.contract_term_id for mapping in body.line_mappings]
+    rows = (
+        await session.execute(
+            select(ContractTermRow, ContractVersionRow)
+            .join(
+                ContractVersionRow,
+                ContractVersionRow.id == ContractTermRow.contract_version_id,
+            )
+            .where(
+                ContractTermRow.tenant_id == active_tenant,
+                ContractTermRow.contract_id == contract.id,
+                ContractTermRow.id.in_(term_ids),
+            )
+        )
+    ).all()
+    terms_by_id = {term.id: (term, version) for term, version in rows}
+    invoice_date = invoice.invoice_date.date()
+    for mapping in body.line_mappings:
+        row = terms_by_id.get(mapping.contract_term_id)
+        if row is None or not term_effective_on(row[0], invoice_date, version=row[1], contract=contract):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Every selected contract term must be effective on the invoice date.",
+            )
+
+    line_mappings = dict(metadata.get("commercial_term_mappings") or {})
+    for mapping in body.line_mappings:
+        line_mappings[str(mapping.invoice_line_id)] = str(mapping.contract_term_id)
+    reviewer_id = str(user.id) if user else None
+    reviewed_at = datetime.now(UTC)
+    metadata["commercial_term_mappings"] = line_mappings
+    metadata["contract_link_source"] = "reviewer"
+    metadata["commercial_mapping_review"] = {
+        "contract_id": str(contract.id),
+        "reviewer_id": reviewer_id,
+        "reviewed_at": reviewed_at.isoformat(),
+        "line_mappings": [
+            {
+                "invoice_line_id": str(mapping.invoice_line_id),
+                "contract_term_id": str(mapping.contract_term_id),
+            }
+            for mapping in body.line_mappings
+        ],
+    }
+    metadata.pop("commercial_review_reason", None)
+    invoice.extra = metadata
+    invoice.contract_id = contract.id
+    invoice.reconciliation_status = "pending"
+    if invoice.document_id is not None:
+        document = await session.get(DocumentRow, invoice.document_id)
+        if document is not None and document.upload_id is not None:
+            artifact = await session.scalar(
+                select(ExtractionArtifact).where(
+                    ExtractionArtifact.upload_id == document.upload_id,
+                    ExtractionArtifact.tenant_id == active_tenant,
+                )
+            )
+            if artifact is not None:
+                review_data = dict(artifact.review_data or {})
+                review_data.update(
+                    {
+                        "status": "committed",
+                        "commercial_match_required": True,
+                        "reason": "Reviewer mapping saved; reconciliation is queued.",
+                        "commercial_mapping_reviewed_at": reviewed_at.isoformat(),
+                        "commercial_mapping_reviewer_id": reviewer_id,
+                    }
+                )
+                artifact.review_data = review_data
+    await session.commit()
+
+    task_id: str | None = None
+    reconciliation_status = "pending"
+    try:
+        from zellovest_workers.tasks.ap_audit import reconcile_invoice
+
+        task = reconcile_invoice.delay(active_tenant, str(invoice.id))
+        task_id = str(task.id)
+    except Exception as enqueue_error:
+        logger.warning(
+            "invoice_term_mapping_enqueue_failed_running_synchronously",
+            tenant_id=active_tenant,
+            invoice_id=str(invoice.id),
+            error_class=type(enqueue_error).__name__,
+        )
+        from zellovest_workers.tasks.ap_audit import reconcile_invoice
+
+        result = reconcile_invoice(active_tenant, str(invoice.id))
+        reconciliation_status = result.get(
+            "reconciliation_status", result.get("status", "failed")
+        )
+        logger.info(
+            "invoice_term_mapping_reconciled_synchronously",
+            tenant_id=active_tenant,
+            invoice_id=str(invoice.id),
+            status=result.get("status"),
+        )
+    logger.info(
+        "invoice_term_mapping_saved",
+        tenant_id=active_tenant,
+        invoice_id=str(invoice.id),
+        contract_id=str(contract.id),
+        reviewer_id=reviewer_id,
+        mapping_count=len(body.line_mappings),
+        task_id=task_id,
+    )
+    return InvoiceTermMappingResponse(
+        invoice_id=invoice.id,
+        contract_id=contract.id,
+        reconciliation_status=reconciliation_status,
+        task_id=task_id,
+    )
 
 
 @router.post("/invoices/{invoice_id}/reconcile", response_model=ReconcileInvoiceResponse)

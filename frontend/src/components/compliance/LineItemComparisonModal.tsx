@@ -49,7 +49,6 @@ export function LineItemComparisonModal({
 
   const loadingPacket = !packetState || packetState.exceptionId !== item.id;
   const packet = packetState?.exceptionId === item.id ? packetState.packet : null;
-
   const formatCurrency = (amount: number, currency = 'USD') => {
     return new Intl.NumberFormat('en-US', {
       style: 'currency',
@@ -57,6 +56,15 @@ export function LineItemComparisonModal({
       minimumFractionDigits: 2,
     }).format(amount);
   };
+  const supportedCashExposure = item.discrepancyAmount > 0;
+  const invoiceVarianceLabel = supportedCashExposure
+    ? formatCurrency(item.discrepancyAmount, item.currency)
+    : item.measurementVariance != null
+      ? `${item.measurementVariance > 0 ? '+' : ''}${item.measurementVariance} ${item.varianceUnit ?? 'units'}`
+      : 'Control finding; no supported cash amount';
+  const measurementRule = item.primaryRule === 'quantity' || item.primaryRule === 'payment_term';
+  const controlRule = item.primaryRule === 'date' || item.primaryRule === 'missing_po';
+  const amountRule = ['line_amount', 'tax', 'freight', 'subtotal', 'invoice_total', 'missing_po'].includes(item.primaryRule);
 
   return (
     <div
@@ -179,7 +187,8 @@ export function LineItemComparisonModal({
             </p>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '6px', borderTop: '1px solid rgba(243, 195, 200, 0.6)', gap: '10px', flexWrap: 'wrap' }}>
               <span style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
-                Total Invoice Discrepancy: <strong style={{ color: 'var(--color-danger)', fontSize: '13px' }}>{formatCurrency(item.discrepancyAmount, item.currency)}</strong>
+                {supportedCashExposure ? 'Supported cash exposure:' : 'Variance:'}{' '}
+                <strong style={{ color: supportedCashExposure ? 'var(--color-danger)' : 'var(--text-primary)', fontSize: '13px' }}>{invoiceVarianceLabel}</strong>
               </span>
               <button
                 onClick={() => onLaunchInvestigation(item)}
@@ -293,7 +302,7 @@ export function LineItemComparisonModal({
                 Line-by-Line Rate & Variance Analysis
               </h3>
               <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                Comparing invoice line items against locked contract term schedule
+                Comparing invoice values against the effective terms and amount checks
               </span>
             </div>
 
@@ -303,16 +312,20 @@ export function LineItemComparisonModal({
                   <tr style={{ backgroundColor: 'var(--bg-surface-tint)', borderBottom: '1px solid var(--border-subtle)' }}>
                     <th style={{ padding: '10px 14px', textAlign: 'left', fontWeight: 600, color: 'var(--text-secondary)' }}>Line #</th>
                     <th style={{ padding: '10px 14px', textAlign: 'left', fontWeight: 600, color: 'var(--text-secondary)' }}>Item & Code</th>
-                    <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>Billed Unit Price</th>
-                    <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>Contracted Price</th>
+                    <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>{measurementRule ? 'Billed Measurement' : amountRule ? 'Billed Amount' : 'Billed Unit Price'}</th>
+                    <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>{measurementRule ? 'Contracted Measurement' : amountRule ? 'Expected Amount' : 'Contracted Price'}</th>
                     <th style={{ padding: '10px 14px', textAlign: 'center', fontWeight: 600, color: 'var(--text-secondary)' }}>Billed Qty</th>
-                    <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>Variance ($)</th>
+                    <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>{controlRule ? 'Review' : measurementRule ? 'Variance' : 'Variance ($)'}</th>
                     <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>Variance (%)</th>
                   </tr>
                 </thead>
                 <tbody>
                   {item.lineItemsComparison.map((li) => {
-                    const isVariance = Math.abs(li.varianceAmount) > 0.01;
+                    const isMeasurement = li.measurementVariance != null;
+                    const measuredVariance = li.measurementVariance ?? 0;
+                    const isVariance = controlRule || (isMeasurement
+                      ? Math.abs(measuredVariance) > 0.001
+                      : Math.abs(li.varianceAmount) > 0.01);
                     return (
                       <tr
                         key={li.id}
@@ -336,10 +349,10 @@ export function LineItemComparisonModal({
                           )}
                         </td>
                         <td style={{ padding: '12px 14px', textAlign: 'right', fontWeight: 600, color: isVariance ? 'var(--color-danger)' : 'var(--text-primary)' }}>
-                          {formatCurrency(li.billedUnitPrice, item.currency)}
+                          {measurementRule ? li.billedUnitPrice : formatCurrency(li.billedUnitPrice, item.currency)}
                         </td>
                         <td style={{ padding: '12px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>
-                          {formatCurrency(li.contractedUnitPrice, item.currency)}
+                          {measurementRule ? li.contractedUnitPrice : formatCurrency(li.contractedUnitPrice, item.currency)}
                         </td>
                         <td style={{ padding: '12px 14px', textAlign: 'center', color: 'var(--text-primary)' }}>
                           {li.billedQuantity}
@@ -350,9 +363,13 @@ export function LineItemComparisonModal({
                           )}
                         </td>
                         <td style={{ padding: '12px 14px', textAlign: 'right', fontWeight: 700, color: isVariance ? 'var(--color-danger)' : 'var(--color-success)' }}>
-                          {isVariance ? (
+                          {controlRule ? (
+                            <span>Review</span>
+                          ) : isVariance ? (
                             <div>
-                              <div>+{formatCurrency(li.varianceAmount, item.currency)}</div>
+                              <div>{isMeasurement
+                                ? `${measuredVariance > 0 ? '+' : ''}${measuredVariance} ${li.varianceUnit ?? 'units'}`
+                                : formatCurrency(li.varianceAmount, item.currency)}</div>
                               {li.extendedVarianceAmount !== undefined && li.billedQuantity > 1 && (
                                 <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-danger)', opacity: 0.85 }}>
                                   Total: +{formatCurrency(li.extendedVarianceAmount, item.currency)}
@@ -364,7 +381,7 @@ export function LineItemComparisonModal({
                           )}
                         </td>
                         <td style={{ padding: '12px 14px', textAlign: 'right' }}>
-                          {isVariance ? (
+                          {isVariance && !isMeasurement && li.variancePct != null ? (
                             <span
                               style={{
                                 display: 'inline-block',
@@ -376,7 +393,7 @@ export function LineItemComparisonModal({
                                 fontSize: '11.5px',
                               }}
                             >
-                              +{li.variancePct.toFixed(1)}%
+                              {li.variancePct > 0 ? '+' : ''}{li.variancePct.toFixed(1)}%
                             </span>
                           ) : (
                             <span style={{ color: 'var(--color-success)', fontWeight: 600 }}>0%</span>

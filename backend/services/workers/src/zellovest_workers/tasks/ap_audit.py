@@ -1,19 +1,15 @@
-"""Deterministic invoice-to-contract reconciliation engine.
-
-Performs point-in-time commercial term compliance checks comparing invoice
-line items and headers against versioned contract schedules in PostgreSQL.
-Financial math is strictly deterministic using Python Decimal (zero LLM math).
-"""
+"""Deterministic, versioned invoice-to-contract reconciliation worker."""
 
 from __future__ import annotations
 
-import re
+import hashlib
+import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from zellovest_shared.db.models import (
@@ -27,63 +23,60 @@ from zellovest_shared.db.models import (
     Invoice as InvoiceRow,
     InvoiceLineItem as InvoiceLineRow,
     PurchaseOrder as PurchaseOrderRow,
+    ReconciliationAuditRun,
     ReconciliationException,
 )
 from zellovest_shared.db.session import get_sync_engine
 from zellovest_shared.logging_conf import get_logger
+from zellovest_shared.pricing import (
+    PRICE_TOLERANCE,
+    compare_unit_price,
+    evaluate_freight_terms,
+    evaluate_invoice_line,
+    invoice_amount_reconciliation,
+    invoice_adjustments_from_metadata,
+    is_freight_line,
+    monetary_recoverable_exposure,
+    normalize_text,
+    payment_term_days,
+    severity_for_variance,
+    tax_rate,
+    term_effective_on,
+    to_decimal,
+    within_quantity,
+)
 from zellovest_workers.celery_app import QUEUE_ANALYTICS, celery_app
 
 logger = get_logger(__name__)
-
-_PRICE_TOLERANCE = Decimal("0.01")
-_NET_DAYS = re.compile(r"\bnet\s+(\d{1,3})\b", re.IGNORECASE)
-_PERCENT_RATE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
-_FREIGHT_KEYWORDS = (
+_RULE_VERSION = "ap-reconcile-v2"
+_RULES = (
+    "date",
+    "purchase_order",
     "freight",
-    "shipping",
-    "delivery",
-    "postage",
-    "carrier",
-    "handling fee",
-    "transportation",
-)
-_FREIGHT_INCLUDED_TERMS = (
-    "fob destination",
-    "included",
-    "prepaid",
-    "free shipping",
-    "zero",
-    "exempt",
-    "no charge",
+    "quantity",
+    "price",
+    "discount",
+    "line_amount",
+    "subtotal",
+    "invoice_total",
+    "tax",
+    "payment_term",
 )
 
 
 def compare_line_item(contract_price: Decimal, invoice_price: Decimal) -> dict[str, Any]:
     """Return deterministic unit-price variance values for one invoice line."""
-    if contract_price == 0:
-        return {
-            "contract_price": str(contract_price),
-            "invoice_price": str(invoice_price),
-            "variance_pct": None,
-            "exception": invoice_price != contract_price,
-        }
-    variance = (invoice_price - contract_price) / contract_price * Decimal("100")
-    return {
-        "contract_price": str(contract_price),
-        "invoice_price": str(invoice_price),
-        "variance_pct": float(variance),
-        "exception": abs(invoice_price - contract_price) > _PRICE_TOLERANCE,
-    }
+    return compare_unit_price(contract_price, invoice_price)
 
 
 def _decimal(value: Any) -> Decimal:
-    """Convert a database or wire numeric value to Decimal without float math."""
-    return Decimal(str(value or 0))
+    """Convert a database or wire number to Decimal without float arithmetic."""
+    return to_decimal(value)
 
 
 def _text(value: str | None) -> str:
     """Normalize product identifiers and descriptions for exact comparisons."""
-    return " ".join((value or "").split()).casefold()
+    return normalize_text(value)
 
 
 def _same_product(invoice_line: InvoiceLineRow, term: ContractTermRow) -> bool:
@@ -99,29 +92,17 @@ def _same_product(invoice_line: InvoiceLineRow, term: ContractTermRow) -> bool:
 
 def _within_quantity(term: ContractTermRow, quantity: Decimal) -> bool:
     """Check the term's optional minimum and maximum quantity limits."""
-    minimum = _decimal(term.qty_min) if term.qty_min is not None else None
-    maximum = _decimal(term.qty_max) if term.qty_max is not None else None
-    return (minimum is None or quantity >= minimum) and (
-        maximum is None or quantity <= maximum
-    )
+    return within_quantity(term.qty_min, term.qty_max, quantity)
 
 
 def _payment_days(value: str | None) -> int | None:
-    """Extract a simple Net N payment period when the invoice has a due date."""
-    match = _NET_DAYS.search(value or "")
-    return int(match.group(1)) if match else None
+    """Extract a simple Net N payment period from contract text."""
+    return payment_term_days(value)
 
 
 def _tax_rate(value: str | None) -> Decimal | None:
-    """Parse an explicit percentage or recognized exempt rule as a fraction."""
-    normalized = _text(value).replace("-", " ")
-    if "exempt" in normalized or "zero rated" in normalized or "tax free" in normalized:
-        return Decimal("0")
-    matches = _PERCENT_RATE.findall(value or "")
-    if len(matches) != 1:
-        return None
-    rate = Decimal(matches[0]) / Decimal("100")
-    return rate if Decimal("0") <= rate <= Decimal("1") else None
+    """Parse an explicit tax percentage or recognized exempt rule."""
+    return tax_rate(value)
 
 
 def _compute_escalated_price(
@@ -130,476 +111,751 @@ def _compute_escalated_price(
     start_date: date,
     invoice_date: date,
 ) -> Decimal:
-    """Calculate annual escalation cap ceiling using exact Decimal math.
+    """Return the shared calendar-anniversary escalation ceiling."""
+    from zellovest_shared.pricing import compute_escalated_price
 
-    Permits compounding at escalation_pct per elapsed 365-day contract year.
-    """
-    if not escalation_pct or escalation_pct <= Decimal("0"):
-        return base_price
-    days_elapsed = (invoice_date - start_date).days
-    years_elapsed = max(0, days_elapsed // 365)
-    if years_elapsed == 0:
-        return base_price
-    # base_price * (1 + escalation_pct/100) ^ years_elapsed
-    multiplier = (Decimal("1") + (escalation_pct / Decimal("100"))) ** years_elapsed
-    return (base_price * multiplier).quantize(Decimal("0.01"))
+    return compute_escalated_price(base_price, escalation_pct, start_date, invoice_date)
 
 
 def _is_freight_line(line: InvoiceLineRow) -> bool:
-    """Detect if an invoice line is a freight or delivery charge."""
-    desc = _text(line.description)
-    code = _text(line.product_code)
-    return any(kw in desc or kw in code for kw in _FREIGHT_KEYWORDS)
-
-
-def _is_freight_included(freight_terms: str | None) -> bool:
-    """Check if contractual terms state that freight is included/FOB Destination."""
-    norm = _text(freight_terms)
-    return any(kw in norm for kw in _FREIGHT_INCLUDED_TERMS)
-
-
-def _review_invoice(
-    session: Session,
-    *,
-    invoice: InvoiceRow,
-    document: DocumentRow | None,
-    artifact: ExtractionArtifact | None,
-    reason: str,
-) -> dict[str, Any]:
-    """Mark the invoice for human attention when a unique term cannot be found."""
-    metadata = dict(invoice.extra or {})
-    metadata["commercial_review_reason"] = reason
-    metadata["commercial_reconciled_at"] = datetime.now(UTC).isoformat()
-    invoice.extra = metadata
-    if document is not None:
-        document.status = "review_needed"
-    if artifact is not None:
-        review_data = dict(artifact.review_data or {})
-        review_data.update(
-            {
-                "status": "pending",
-                "document_type": "invoice",
-                "reason": reason,
-                "commercial_match_required": True,
-            }
-        )
-        if artifact.review_status != "committed":
-            artifact.review_status = "pending"
-        artifact.review_data = review_data
-    session.commit()
-    logger.warning(
-        "invoice_contract_match_review_required",
-        tenant_id=invoice.tenant_id,
-        invoice_id=str(invoice.id),
-        reason=reason,
-    )
-    return {
-        "tenant_id": invoice.tenant_id,
-        "invoice_id": str(invoice.id),
-        "status": "review_needed",
-        "reason": reason,
-    }
+    """Detect an invoice line that describes freight or delivery."""
+    return is_freight_line(line.description, line.product_code)
 
 
 def _make_exception(
     *,
     invoice: InvoiceRow,
     invoice_line: InvoiceLineRow | None,
-    contract: ContractRow,
-    version: ContractVersionRow,
-    term: ContractTermRow,
+    contract: ContractRow | None,
+    version: ContractVersionRow | None,
+    term: ContractTermRow | None,
     rule: ExceptionRule,
     expected: Decimal | None,
     billed: Decimal | None,
     variance_amount: Decimal | None = None,
     variance_pct: float | None = None,
+    measurement_variance: Decimal | None = None,
+    variance_unit: str | None = None,
     po_id: UUID | None = None,
     severity_override: str | None = None,
 ) -> ReconciliationException:
-    """Build an immutable exception tied to its exact contract version and term."""
-    if severity_override:
-        severity = severity_override
-    else:
-        magnitude = abs(variance_pct or 0)
-        severity = "high" if magnitude >= 10 else "medium" if magnitude >= 2 else "low"
+    """Build an immutable finding, keeping monetary and measured variance apart."""
+    severity = severity_override or severity_for_variance(variance_pct)
+    if severity_override is None and measurement_variance is not None:
+        severity = "high" if abs(measurement_variance) >= 10 else "medium"
     return ReconciliationException(
         tenant_id=invoice.tenant_id,
         invoice_id=invoice.id,
         invoice_line_id=invoice_line.id if invoice_line else None,
-        contract_id=contract.id,
-        contract_version_id=version.id,
-        contract_term_id=term.id,
+        contract_id=contract.id if contract else None,
+        contract_version_id=version.id if version else None,
+        contract_term_id=term.id if term else None,
         po_id=po_id or invoice.po_id,
         rule_type=rule,
         expected_value=float(expected) if expected is not None else None,
         billed_value=float(billed) if billed is not None else None,
         variance_amount=float(variance_amount) if variance_amount is not None else None,
+        measurement_variance=(
+            float(measurement_variance) if measurement_variance is not None else None
+        ),
+        variance_unit=variance_unit,
         variance_pct=variance_pct,
         severity=severity,
         status=ExceptionStatus.OPEN,
     )
 
 
-@celery_app.task(
-    name="zellovest.workers.tasks.ap_audit.reconcile_invoice",
-    queue=QUEUE_ANALYTICS,
-    max_retries=3,
-)
-def reconcile_invoice(
-    tenant_id: str,
-    invoice_id: str,
-    force: bool = False,
+def _initial_rule_results() -> dict[str, dict[str, Any]]:
+    """Create explicit evaluation states for every advertised audit rule."""
+    return {rule: {"status": "pending", "details": []} for rule in _RULES}
+
+
+def _set_rule(
+    results: dict[str, dict[str, Any]],
+    rule: str,
+    result: str,
+    detail: str | None = None,
+) -> None:
+    """Record a rule outcome without allowing later rows to hide failures."""
+    item = results[rule]
+    current = item["status"]
+    priority = {"pending": 0, "not_applicable": 1, "passed": 2, "requires_review": 3, "failed": 4}
+    if priority[result] > priority.get(current, 0) or current == "pending":
+        item["status"] = result
+    if detail:
+        item["details"].append(detail)
+
+
+def _review_artifacts(
+    session: Session, invoice: InvoiceRow
+) -> tuple[DocumentRow | None, ExtractionArtifact | None]:
+    """Load the source document and extraction review state for an invoice."""
+    document = session.get(DocumentRow, invoice.document_id) if invoice.document_id else None
+    artifact = (
+        session.execute(
+            select(ExtractionArtifact).where(ExtractionArtifact.upload_id == document.upload_id)
+        ).scalar_one_or_none()
+        if document is not None and document.upload_id is not None
+        else None
+    )
+    return document, artifact
+
+
+def _monetary_exposure(exceptions: list[ReconciliationException]) -> Decimal:
+    """Return net supported exposure without counting nested amount checks twice."""
+    return monetary_recoverable_exposure(
+        (exception.rule_type, exception.variance_amount) for exception in exceptions
+    )
+
+
+def _queue_investigations(tenant_id: str, invoice_id: str, exceptions: list[ReconciliationException]) -> None:
+    """Queue evidence packets for newly committed findings without failing audit."""
+    if not exceptions:
+        return
+    try:
+        from zellovest_workers.tasks.decision_packets import precompute_ap_investigation_packet
+
+        for exception in exceptions:
+            precompute_ap_investigation_packet.delay(
+                tenant_id=tenant_id,
+                exception_id=str(exception.id),
+            )
+    except Exception as exc:
+        logger.warning(
+            "ap_investigation_packet_enqueue_failed",
+            tenant_id=tenant_id,
+            invoice_id=invoice_id,
+            error_class=type(exc).__name__,
+        )
+
+
+def _finalize_run(
+    session: Session,
+    *,
+    invoice: InvoiceRow,
+    run: ReconciliationAuditRun,
+    exceptions: list[ReconciliationException],
+    rule_results: dict[str, dict[str, Any]],
+    state: str,
+    reason: str | None = None,
 ) -> dict[str, Any]:
-    """Compare invoice lines and header with effective vendor contract terms."""
+    """Persist the current run and findings while retaining earlier run history."""
+    for exception in exceptions:
+        exception.audit_run_id = run.id
+        session.add(exception)
+    session.flush()
+    exposure = _monetary_exposure(exceptions)
+    now = datetime.now(UTC)
+    run.status = state
+    run.review_reason = reason
+    run.rule_results = rule_results
+    run.exception_count = len(exceptions)
+    run.total_discrepancy_amount = exposure
+    run.completed_at = now
+    invoice.current_reconciliation_run_id = run.id
+    invoice.reconciliation_status = state
+    metadata = dict(invoice.extra or {})
+    metadata["commercial_reconciled_at"] = now.isoformat()
+    metadata["commercial_exception_count"] = len(exceptions)
+    metadata["total_discrepancy_amount"] = float(exposure)
+    metadata["commercial_audit_run_id"] = str(run.id)
+    metadata["commercial_audit_rule_version"] = run.rule_version
+    if reason:
+        metadata["commercial_review_reason"] = reason
+    else:
+        metadata.pop("commercial_review_reason", None)
+    invoice.extra = metadata
+    if state in {"needs_review", "blocked"}:
+        document, artifact = _review_artifacts(session, invoice)
+        if document is not None:
+            document.status = "review_needed"
+        if artifact is not None:
+            review_data = dict(artifact.review_data or {})
+            review_data.update(
+                {
+                    "status": "committed" if artifact.review_status == "committed" else "pending",
+                    "document_type": "invoice",
+                    "reason": reason,
+                    "commercial_match_required": True,
+                    "audit_run_id": str(run.id),
+                }
+            )
+            artifact.review_data = review_data
+            if artifact.review_status != "committed":
+                artifact.review_status = "pending"
+    else:
+        document, artifact = _review_artifacts(session, invoice)
+        if artifact is not None and artifact.review_status == "committed":
+            review_data = dict(artifact.review_data or {})
+            review_data.update(
+                {
+                    "status": "committed",
+                    "commercial_match_required": False,
+                    "commercial_reconciled_at": now.isoformat(),
+                    "audit_run_id": str(run.id),
+                }
+            )
+            review_data.pop("reason", None)
+            artifact.review_data = review_data
+            if document is not None and document.status == "review_needed":
+                document.status = "extracted"
+    session.commit()
+    _queue_investigations(invoice.tenant_id, str(invoice.id), exceptions)
+    logger.info(
+        "reconcile_run_saved",
+        tenant_id=invoice.tenant_id,
+        invoice_id=str(invoice.id),
+        audit_run_id=str(run.id),
+        status=state,
+        exception_count=len(exceptions),
+        monetary_exposure=float(exposure),
+    )
+    return {
+        "tenant_id": invoice.tenant_id,
+        "invoice_id": str(invoice.id),
+        "audit_run_id": str(run.id),
+        "status": state,
+        "contract_id": str(invoice.contract_id) if invoice.contract_id else None,
+        "exception_count": len(exceptions),
+        "total_discrepancy_amount": float(exposure),
+        "review_reason": reason,
+    }
+
+
+def _canonical(value: Any) -> Any:
+    """Convert ORM values to stable JSON values for run fingerprints."""
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, Decimal):
+        return str(value)
+    if hasattr(value, "value"):
+        return value.value
+    return value
+
+
+def _fingerprint(
+    invoice: InvoiceRow,
+    lines: list[InvoiceLineRow],
+    contracts: list[ContractRow],
+    joined: list[tuple[ContractTermRow, ContractVersionRow, ContractRow]],
+    po: PurchaseOrderRow | None,
+) -> str:
+    """Hash invoice inputs and only commercial terms that can affect this audit."""
+    metadata = dict(invoice.extra or {})
+    relevant_rows = [
+        row for row in joined if any(_same_product(line, row[0]) for line in lines)
+    ]
+    linked_contract_id = invoice.contract_id or (po.contract_id if po is not None else None)
+    mappings = metadata.get("commercial_term_mappings")
+    mapped_term_ids = {
+        str(term_id)
+        for term_id in (mappings.values() if isinstance(mappings, dict) else [])
+    }
+    relevant_rows.extend(
+        row for row in joined
+        if str(row[0].id) in mapped_term_ids and row not in relevant_rows
+    )
+    relevant_contract_ids = {row[2].id for row in relevant_rows}
+    if linked_contract_id is not None:
+        relevant_contract_ids.add(linked_contract_id)
+    if any(_is_freight_line(line) for line in lines):
+        if linked_contract_id is not None:
+            freight_contract_id = linked_contract_id
+        else:
+            matched_contract_ids = {row[2].id for row in relevant_rows}
+            freight_contract_id = next(iter(matched_contract_ids)) if len(matched_contract_ids) == 1 else None
+        if freight_contract_id is not None:
+            relevant_rows.extend(
+                row for row in joined if row[2].id == freight_contract_id and row not in relevant_rows
+            )
+            relevant_contract_ids.add(freight_contract_id)
+    relevant_contracts = [
+        contract for contract in contracts if contract.id in relevant_contract_ids
+    ]
+    payload = {
+        "rule_version": _RULE_VERSION,
+        "vendor_has_terms": bool(joined),
+        "vendor_has_contracts": bool(contracts),
+        "invoice": {
+            key: _canonical(getattr(invoice, key))
+            for key in (
+                "id",
+                "vendor_id",
+                "contract_id",
+                "po_id",
+                "invoice_number",
+                "invoice_date",
+                "due_date",
+                "currency",
+                "subtotal",
+                "tax_amount",
+                "total_amount",
+            )
+        },
+        "adjustments": metadata.get("adjustments"),
+        "adjustment_amount": metadata.get("adjustment_amount"),
+        "discount_amount": metadata.get("discount_amount"),
+        "credit_amount": metadata.get("credit_amount"),
+        "term_mappings": metadata.get("commercial_term_mappings"),
+        "lines": [
+            {
+                key: _canonical(getattr(line, key))
+                for key in (
+                    "id",
+                    "line_no",
+                    "description",
+                    "product_code",
+                    "quantity",
+                    "unit_price",
+                    "total",
+                )
+            }
+            for line in lines
+        ],
+        "contracts": [
+            {
+                "id": _canonical(contract.id),
+                "start_date": _canonical(contract.start_date),
+                "end_date": _canonical(contract.end_date),
+                "status": _canonical(contract.status),
+            }
+            for contract in relevant_contracts
+        ],
+        "terms": [
+            {
+                "term": {
+                    key: _canonical(getattr(term, key))
+                    for key in (
+                        "id",
+                        "contract_id",
+                        "contract_version_id",
+                        "contract_line_id",
+                        "line_no",
+                        "product_code",
+                        "description",
+                        "unit_price",
+                        "currency",
+                        "uom",
+                        "qty_min",
+                        "qty_max",
+                        "discount_pct",
+                        "tax_rule",
+                        "payment_terms",
+                        "freight_terms",
+                        "escalation_pct",
+                        "escalation_mode",
+                        "effective_from",
+                        "effective_to",
+                    )
+                },
+                "version": {
+                    key: _canonical(getattr(version, key))
+                    for key in (
+                        "effective_from",
+                        "effective_to",
+                        "contract_start_date",
+                        "contract_end_date",
+                        "termination_clause",
+                    )
+                },
+            }
+            for term, version, _ in relevant_rows
+        ],
+        "po": (
+            {
+                key: _canonical(getattr(po, key))
+                for key in ("id", "vendor_id", "contract_id", "total_amount", "currency")
+            }
+            if po is not None
+            else None
+        ),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _tier_distance(term: ContractTermRow, quantity: Decimal) -> Decimal:
+    """Measure how far a quantity sits outside a tier for a review finding."""
+    lower = _decimal(term.qty_min) if term.qty_min is not None else None
+    upper = _decimal(term.qty_max) if term.qty_max is not None else None
+    if lower is not None and quantity < lower:
+        return lower - quantity
+    if upper is not None and quantity > upper:
+        return quantity - upper
+    return Decimal("0")
+
+
+def _date_distance(term: ContractTermRow, invoice_date: date) -> int:
+    """Choose the nearest term boundary for a point-in-time date finding."""
+    if invoice_date < term.effective_from:
+        return (term.effective_from - invoice_date).days
+    if term.effective_to is not None and invoice_date > term.effective_to:
+        return (invoice_date - term.effective_to).days
+    return 0
+
+
+def _run_reconciliation(tenant_id: str, invoice_id: str, *, force: bool) -> dict[str, Any]:
+    """Resolve applicable terms and evaluate independent commercial rules."""
     logger.info("reconcile_started", tenant_id=tenant_id, invoice_id=invoice_id, force=force)
-    engine = get_sync_engine()
-    with Session(engine) as session:
+    invoice_uuid = UUID(invoice_id)
+    with Session(get_sync_engine()) as session:
         invoice = session.execute(
             select(InvoiceRow)
-            .where(
-                InvoiceRow.id == UUID(invoice_id),
-                InvoiceRow.tenant_id == tenant_id,
-            )
+            .where(InvoiceRow.id == invoice_uuid, InvoiceRow.tenant_id == tenant_id)
             .with_for_update()
         ).scalar_one_or_none()
         if invoice is None:
             logger.warning("reconcile_invoice_not_found", tenant_id=tenant_id, invoice_id=invoice_id)
             return {"tenant_id": tenant_id, "invoice_id": invoice_id, "status": "not_found"}
 
-        metadata = dict(invoice.extra or {})
-        if metadata.get("commercial_reconciled_at") and not force:
-            logger.info("reconcile_invoice_idempotent", tenant_id=tenant_id, invoice_id=invoice_id)
+        lines = session.execute(
+            select(InvoiceLineRow)
+            .where(InvoiceLineRow.invoice_id == invoice.id, InvoiceLineRow.tenant_id == tenant_id)
+            .order_by(InvoiceLineRow.line_no)
+        ).scalars().all()
+        po = (
+            session.execute(
+                select(PurchaseOrderRow).where(
+                    PurchaseOrderRow.id == invoice.po_id,
+                    PurchaseOrderRow.tenant_id == tenant_id,
+                )
+            ).scalar_one_or_none()
+            if invoice.po_id
+            else None
+        )
+        requested_contract_id = invoice.contract_id or (po.contract_id if po else None)
+        if invoice.contract_id and po and po.contract_id and invoice.contract_id != po.contract_id:
+            requested_contract_id = invoice.contract_id
+        contract_query = select(ContractRow).where(
+            ContractRow.tenant_id == tenant_id,
+            ContractRow.vendor_id == invoice.vendor_id if invoice.vendor_id else ContractRow.id.is_(None),
+        )
+        if requested_contract_id is not None:
+            contract_query = contract_query.where(ContractRow.id == requested_contract_id)
+        contracts = session.execute(contract_query.order_by(ContractRow.id)).scalars().all()
+        contract_ids = [contract.id for contract in contracts]
+        joined: list[tuple[ContractTermRow, ContractVersionRow, ContractRow]] = []
+        if contract_ids:
+            joined = list(
+                session.execute(
+                    select(ContractTermRow, ContractVersionRow, ContractRow)
+                    .join(
+                        ContractVersionRow,
+                        ContractVersionRow.id == ContractTermRow.contract_version_id,
+                    )
+                    .join(ContractRow, ContractRow.id == ContractTermRow.contract_id)
+                    .where(
+                        ContractTermRow.tenant_id == tenant_id,
+                        ContractTermRow.contract_id.in_(contract_ids),
+                    )
+                    .order_by(
+                        ContractRow.id,
+                        ContractTermRow.line_no,
+                        ContractTermRow.effective_from,
+                        ContractTermRow.version_no,
+                    )
+                ).all()
+            )
+
+        fingerprint = _fingerprint(invoice, lines, contracts, joined, po)
+        latest_run = session.execute(
+            select(ReconciliationAuditRun)
+            .where(
+                ReconciliationAuditRun.tenant_id == tenant_id,
+                ReconciliationAuditRun.invoice_id == invoice.id,
+            )
+            .order_by(ReconciliationAuditRun.created_at.desc(), ReconciliationAuditRun.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if (
+            not force
+            and latest_run is not None
+            and latest_run.input_fingerprint == fingerprint
+            and latest_run.status in {"completed", "needs_review", "blocked"}
+        ):
+            logger.info(
+                "reconcile_invoice_idempotent",
+                tenant_id=tenant_id,
+                invoice_id=invoice_id,
+                audit_run_id=str(latest_run.id),
+                status=latest_run.status,
+            )
+            invoice.current_reconciliation_run_id = latest_run.id
+            invoice.reconciliation_status = latest_run.status
+            document, artifact = _review_artifacts(session, invoice)
+            if artifact is not None and artifact.review_status == "committed":
+                review_data = dict(artifact.review_data or {})
+                needs_mapping_review = latest_run.status in {"needs_review", "blocked"}
+                review_data.update(
+                    {
+                        "status": "committed",
+                        "commercial_match_required": needs_mapping_review,
+                        "audit_run_id": str(latest_run.id),
+                    }
+                )
+                if latest_run.review_reason:
+                    review_data["reason"] = latest_run.review_reason
+                else:
+                    review_data.pop("reason", None)
+                artifact.review_data = review_data
+                if document is not None and document.status == "review_needed" and not needs_mapping_review:
+                    document.status = "extracted"
+            session.commit()
             return {
                 "tenant_id": tenant_id,
                 "invoice_id": invoice_id,
+                "audit_run_id": str(latest_run.id),
                 "status": "already_reconciled",
+                "reconciliation_status": latest_run.status,
+                "exception_count": latest_run.exception_count,
+                "total_discrepancy_amount": float(latest_run.total_discrepancy_amount or 0),
             }
 
-        # Clear existing exceptions on force re-reconciliation
-        if force:
-            old_exc_ids = session.execute(
-                select(ReconciliationException.id).where(
-                    ReconciliationException.tenant_id == tenant_id,
-                    ReconciliationException.invoice_id == invoice.id,
-                )
-            ).scalars().all()
-            if old_exc_ids:
-                from zellovest_shared.db.intelligence import DecisionPacket
-
-                session.execute(
-                    delete(DecisionPacket).where(
-                        DecisionPacket.tenant_id == tenant_id,
-                        DecisionPacket.entity_type == "reconciliation_exception",
-                        DecisionPacket.entity_id.in_(old_exc_ids),
-                    )
-                )
-            session.execute(
-                delete(ReconciliationException).where(
-                    ReconciliationException.tenant_id == tenant_id,
-                    ReconciliationException.invoice_id == invoice.id,
-                )
-            )
-
-        if invoice.vendor_id is None:
-            document = session.get(DocumentRow, invoice.document_id) if invoice.document_id else None
-            artifact = (
-                session.execute(
-                    select(ExtractionArtifact).where(
-                        ExtractionArtifact.upload_id == document.upload_id
-                    )
-                ).scalar_one_or_none()
-                if document is not None and document.upload_id is not None
-                else None
-            )
-            return _review_invoice(
-                session,
-                invoice=invoice,
-                document=document,
-                artifact=artifact,
-                reason="A canonical vendor could not be resolved for this invoice.",
-            )
-
-        invoice_date = invoice.invoice_date.date()
-        lines = session.execute(
-            select(InvoiceLineRow)
-            .where(
-                InvoiceLineRow.invoice_id == invoice.id,
-                InvoiceLineRow.tenant_id == tenant_id,
-            )
-            .order_by(InvoiceLineRow.line_no)
-        ).scalars().all()
-        if not lines:
-            document = session.get(DocumentRow, invoice.document_id) if invoice.document_id else None
-            artifact = (
-                session.execute(
-                    select(ExtractionArtifact).where(
-                        ExtractionArtifact.upload_id == document.upload_id
-                    )
-                ).scalar_one_or_none()
-                if document is not None and document.upload_id is not None
-                else None
-            )
-            return _review_invoice(
-                session,
-                invoice=invoice,
-                document=document,
-                artifact=artifact,
-                reason="Invoice has no line items to match against commercial terms.",
-            )
-
-        # Query all contracts and versioned terms for this vendor
-        joined = session.execute(
-            select(ContractTermRow, ContractVersionRow, ContractRow)
-            .join(
-                ContractVersionRow,
-                ContractVersionRow.id == ContractTermRow.contract_version_id,
-            )
-            .join(ContractRow, ContractRow.id == ContractTermRow.contract_id)
-            .where(
-                ContractTermRow.tenant_id == tenant_id,
-                ContractRow.tenant_id == tenant_id,
-                ContractRow.vendor_id == invoice.vendor_id,
-            )
-        ).all()
-
-        vendor_contracts = session.execute(
-            select(ContractRow).where(
-                ContractRow.tenant_id == tenant_id,
-                ContractRow.vendor_id == invoice.vendor_id,
-            )
-        ).scalars().all()
-
-        if not vendor_contracts or not joined:
-            document = session.get(DocumentRow, invoice.document_id) if invoice.document_id else None
-            artifact = (
-                session.execute(
-                    select(ExtractionArtifact).where(
-                        ExtractionArtifact.upload_id == document.upload_id
-                    )
-                ).scalar_one_or_none()
-                if document is not None and document.upload_id is not None
-                else None
-            )
-            return _review_invoice(
-                session,
-                invoice=invoice,
-                document=document,
-                artifact=artifact,
-                reason="No active commercial contract found in the ledger for this vendor.",
-            )
-
-        exceptions: list[ReconciliationException] = []
-        matched_contract_ids: set[UUID] = set()
-        matched_terms: list[tuple[InvoiceLineRow, ContractRow, ContractVersionRow, ContractTermRow]] = []
-        review_reason: str | None = None
-
-        # ---------------------------------------------------------------------
-        # Rule 8: Premature and Post-Expiration Date Boundaries
-        # ---------------------------------------------------------------------
-        all_starts = [t.effective_from for t, _, _ in joined if t.effective_from is not None] or [
-            c.start_date for c in vendor_contracts if c.start_date is not None
-        ]
-        earliest_start = min(all_starts) if all_starts else None
-
-        has_open_ended = any(t.effective_to is None for t, _, _ in joined) or any(
-            c.end_date is None for c in vendor_contracts
+        run = ReconciliationAuditRun(
+            tenant_id=tenant_id,
+            invoice_id=invoice.id,
+            input_fingerprint=fingerprint,
+            rule_version=_RULE_VERSION,
+            status="running",
         )
-        all_ends = [t.effective_to for t, _, _ in joined if t.effective_to is not None] or [
-            c.end_date for c in vendor_contracts if c.end_date is not None
-        ]
-        latest_end = max(all_ends) if (all_ends and not has_open_ended) else None
+        session.add(run)
+        session.flush()
+        exceptions: list[ReconciliationException] = []
+        rule_results = _initial_rule_results()
+        review_reason: str | None = None
+        state: str | None = None
+        metadata = dict(invoice.extra or {})
+        invoice_date = invoice.invoice_date.date() if invoice.invoice_date else None
 
-        # Premature billing check
-        if earliest_start and invoice_date < earliest_start:
-            default_term, default_version, default_contract = joined[0]
-            exceptions.append(
-                _make_exception(
-                    invoice=invoice,
-                    invoice_line=lines[0] if lines else None,
-                    contract=default_contract,
-                    version=default_version,
-                    term=default_term,
-                    rule=ExceptionRule.DATE,
-                    expected=Decimal("0.00"),
-                    billed=_decimal(invoice.total_amount),
-                    variance_amount=_decimal(invoice.total_amount),
-                    variance_pct=100.0,
-                    severity_override="high",
-                )
+        amount_results = invoice_amount_reconciliation(
+            lines=lines,
+            subtotal=invoice.subtotal,
+            tax_amount=invoice.tax_amount,
+            total_amount=invoice.total_amount,
+            adjustments=invoice_adjustments_from_metadata(metadata),
+        )
+        for line in lines:
+            calculated = (_decimal(line.quantity) * _decimal(line.unit_price)).quantize(
+                Decimal("0.01")
             )
-
-        # Post-expiration billing check
-        if latest_end and invoice_date > latest_end:
-            default_term, default_version, default_contract = joined[0]
-            exceptions.append(
-                _make_exception(
-                    invoice=invoice,
-                    invoice_line=lines[0] if lines else None,
-                    contract=default_contract,
-                    version=default_version,
-                    term=default_term,
-                    rule=ExceptionRule.DATE,
-                    expected=Decimal("0.00"),
-                    billed=_decimal(invoice.total_amount),
-                    variance_amount=_decimal(invoice.total_amount),
-                    variance_pct=100.0,
-                    severity_override="high",
-                )
-            )
-
-        # ---------------------------------------------------------------------
-        # Rule 9: Purchase Order Linkage & Ceiling Check
-        # ---------------------------------------------------------------------
-        po_row: PurchaseOrderRow | None = None
-        if invoice.po_id is not None:
-            po_row = session.get(PurchaseOrderRow, invoice.po_id)
-            if po_row is not None:
-                if po_row.vendor_id != invoice.vendor_id:
-                    default_term, default_version, default_contract = joined[0]
-                    exceptions.append(
-                        _make_exception(
-                            invoice=invoice,
-                            invoice_line=lines[0] if lines else None,
-                            contract=default_contract,
-                            version=default_version,
-                            term=default_term,
-                            rule=ExceptionRule.MISSING_PO,
-                            expected=Decimal("0.00"),
-                            billed=_decimal(invoice.total_amount),
-                            variance_amount=_decimal(invoice.total_amount),
-                            variance_pct=100.0,
-                            po_id=po_row.id,
-                            severity_override="high",
-                        )
+            line_variance = (_decimal(line.total) - calculated).quantize(Decimal("0.01"))
+            if abs(line_variance) > PRICE_TOLERANCE:
+                pct = float(line_variance / calculated * Decimal("100")) if calculated else 100.0
+                exceptions.append(
+                    _make_exception(
+                        invoice=invoice,
+                        invoice_line=line,
+                        contract=None,
+                        version=None,
+                        term=None,
+                        rule=ExceptionRule.LINE_AMOUNT,
+                        expected=calculated,
+                        billed=_decimal(line.total),
+                        variance_amount=line_variance,
+                        variance_pct=pct,
                     )
-                elif _decimal(invoice.total_amount) > _decimal(po_row.total_amount) + _PRICE_TOLERANCE:
-                    default_term, default_version, default_contract = joined[0]
-                    po_variance = _decimal(invoice.total_amount) - _decimal(po_row.total_amount)
-                    po_pct = (
-                        float((po_variance / _decimal(po_row.total_amount)) * Decimal("100"))
-                        if po_row.total_amount
+                )
+                _set_rule(rule_results, "line_amount", "failed", f"Line {line.line_no} total differs from quantity × unit price.")
+            else:
+                _set_rule(rule_results, "line_amount", "passed")
+        if amount_results["subtotal_exception"]:
+            variance = _decimal(amount_results["subtotal_variance"])
+            exceptions.append(
+                _make_exception(
+                    invoice=invoice,
+                    invoice_line=None,
+                    contract=None,
+                    version=None,
+                    term=None,
+                    rule=ExceptionRule.SUBTOTAL,
+                    expected=_decimal(amount_results["line_total_sum"]),
+                    billed=_decimal(amount_results["billed_subtotal"]),
+                    variance_amount=variance,
+                    variance_pct=(
+                        float(variance / _decimal(amount_results["line_total_sum"]) * 100)
+                        if _decimal(amount_results["line_total_sum"])
                         else 100.0
-                    )
-                    exceptions.append(
-                        _make_exception(
-                            invoice=invoice,
-                            invoice_line=lines[0] if lines else None,
-                            contract=default_contract,
-                            version=default_version,
-                            term=default_term,
-                            rule=ExceptionRule.MISSING_PO,
-                            expected=_decimal(po_row.total_amount),
-                            billed=_decimal(invoice.total_amount),
-                            variance_amount=po_variance,
-                            variance_pct=po_pct,
-                            po_id=po_row.id,
-                            severity_override="high" if po_pct >= 10 else "medium",
-                        )
-                    )
-        elif _decimal(invoice.total_amount) >= Decimal("5000.00"):
-            # Standard enterprise threshold requiring an authorized purchase order
-            default_term, default_version, default_contract = joined[0]
+                    ),
+                )
+            )
+            _set_rule(rule_results, "subtotal", "failed", "Subtotal differs from the sum of invoice line totals.")
+        else:
+            _set_rule(rule_results, "subtotal", "passed")
+        if amount_results["invoice_total_exception"]:
+            variance = _decimal(amount_results["invoice_total_variance"])
             exceptions.append(
                 _make_exception(
                     invoice=invoice,
-                    invoice_line=lines[0] if lines else None,
-                    contract=default_contract,
-                    version=default_version,
-                    term=default_term,
-                    rule=ExceptionRule.MISSING_PO,
-                    expected=Decimal("0.00"),
-                    billed=_decimal(invoice.total_amount),
-                    variance_amount=_decimal(invoice.total_amount),
-                    variance_pct=100.0,
-                    severity_override="high" if _decimal(invoice.total_amount) >= Decimal("25000") else "medium",
+                    invoice_line=None,
+                    contract=None,
+                    version=None,
+                    term=None,
+                    rule=ExceptionRule.INVOICE_TOTAL,
+                    expected=_decimal(amount_results["expected_total"]),
+                    billed=_decimal(amount_results["billed_total"]),
+                    variance_amount=variance,
+                    variance_pct=(
+                        float(variance / _decimal(amount_results["expected_total"]) * 100)
+                        if _decimal(amount_results["expected_total"])
+                        else 100.0
+                    ),
                 )
             )
+            _set_rule(rule_results, "invoice_total", "failed", "Invoice total differs from subtotal + tax + recorded adjustments.")
+        else:
+            _set_rule(rule_results, "invoice_total", "passed")
 
-        # ---------------------------------------------------------------------
-        # Rules 1-4, 7: Line Item Rate, Escalation, Quantity & Freight Checks
-        # ---------------------------------------------------------------------
-        for invoice_line in lines:
-            # Check for freight lines against contract freight terms
-            if _is_freight_line(invoice_line):
-                # Search if contract provides freight included / FOB Destination
-                freight_terms_list = [term.freight_terms for term, _, _ in joined if term.freight_terms]
-                if any(_is_freight_included(f) for f in freight_terms_list):
-                    billed_freight = _decimal(invoice_line.total)
-                    if billed_freight > _PRICE_TOLERANCE:
-                        default_term, default_version, default_contract = joined[0]
-                        exceptions.append(
-                            _make_exception(
-                                invoice=invoice,
-                                invoice_line=invoice_line,
-                                contract=default_contract,
-                                version=default_version,
-                                term=default_term,
-                                rule=ExceptionRule.FREIGHT,
-                                expected=Decimal("0.00"),
-                                billed=billed_freight,
-                                variance_amount=billed_freight,
-                                variance_pct=100.0,
-                                severity_override="medium",
-                            )
-                        )
-                        continue
+        if invoice_date is None:
+            state = "blocked"
+            review_reason = "Invoice date is unavailable; confirm the governing date before audit."
+        elif invoice.vendor_id is None:
+            state = "blocked"
+            review_reason = "A canonical vendor could not be resolved for this invoice."
+        elif not lines:
+            state = "blocked"
+            review_reason = "Invoice has no line items to match against commercial terms."
+        elif not contracts or not joined:
+            state = "blocked"
+            review_reason = "No commercial contract terms are available for this vendor and invoice date."
 
-            product_rows = [
-                (term, version, contract)
-                for term, version, contract in joined
-                if _same_product(invoice_line, term)
-            ]
-            active_rows = [
-                (term, version, contract)
-                for term, version, contract in product_rows
-                if term.effective_from <= invoice_date
-                and (term.effective_to is None or term.effective_to >= invoice_date)
-            ]
-            if not active_rows:
-                # Check if product was active in past or future (Date window mismatch)
-                if product_rows:
-                    past_or_future_term, version, contract = product_rows[0]
-                    exceptions.append(
-                        _make_exception(
-                            invoice=invoice,
-                            invoice_line=invoice_line,
-                            contract=contract,
-                            version=version,
-                            term=past_or_future_term,
-                            rule=ExceptionRule.DATE,
-                            expected=Decimal("0.00"),
-                            billed=_decimal(invoice_line.total),
-                            variance_amount=_decimal(invoice_line.total),
-                            variance_pct=100.0,
-                            severity_override="high",
-                        )
-                    )
-                    continue
+        if state == "blocked":
+            for rule in ("date", "purchase_order", "freight", "quantity", "price", "discount", "tax", "payment_term"):
+                _set_rule(rule_results, rule, "requires_review", review_reason)
+            return _finalize_run(
+                session,
+                invoice=invoice,
+                run=run,
+                exceptions=exceptions,
+                rule_results=rule_results,
+                state="blocked",
+                reason=review_reason,
+            )
 
-                review_reason = (
-                    f"No effective contract term matches invoice line {invoice_line.line_no} "
-                    f"on {invoice_date.isoformat()}."
+        assert invoice_date is not None
+        if invoice.contract_id and po and po.contract_id and invoice.contract_id != po.contract_id:
+            review_reason = "Invoice contract and purchase order reference different agreements."
+        if po is not None and po.vendor_id != invoice.vendor_id:
+            anchor = joined[0] if joined else (None, None, None)
+            exceptions.append(
+                _make_exception(
+                    invoice=invoice,
+                    invoice_line=None,
+                    contract=anchor[2],
+                    version=anchor[1],
+                    term=anchor[0],
+                    rule=ExceptionRule.MISSING_PO,
+                    expected=None,
+                    billed=_decimal(invoice.total_amount),
+                    variance_pct=100.0,
+                    po_id=po.id,
+                    severity_override="high",
                 )
-                break
-
-            currency_terms = {term.currency.upper() for term, _, _ in active_rows}
-            if len(currency_terms) != 1 or invoice.currency.upper() not in currency_terms:
-                expected_currencies = ", ".join(sorted(currency_terms))
-                review_reason = (
-                    f"Invoice currency {invoice.currency} does not match contract currency "
-                    f"{expected_currencies} on line {invoice_line.line_no}."
+            )
+            _set_rule(rule_results, "purchase_order", "failed", "Purchase order belongs to a different vendor.")
+        elif po is not None and _decimal(invoice.total_amount) > _decimal(po.total_amount) + PRICE_TOLERANCE:
+            anchor = next((row for row in joined if row[2].id == (invoice.contract_id or po.contract_id)), joined[0])
+            overage = _decimal(invoice.total_amount) - _decimal(po.total_amount)
+            pct = float(overage / _decimal(po.total_amount) * 100) if _decimal(po.total_amount) else 100.0
+            exceptions.append(
+                _make_exception(
+                    invoice=invoice,
+                    invoice_line=None,
+                    contract=anchor[2],
+                    version=anchor[1],
+                    term=anchor[0],
+                    rule=ExceptionRule.MISSING_PO,
+                    expected=_decimal(po.total_amount),
+                    billed=_decimal(invoice.total_amount),
+                    variance_pct=pct,
+                    po_id=po.id,
+                    severity_override="high" if pct >= 10 else "medium",
                 )
-                break
+            )
+            _set_rule(rule_results, "purchase_order", "failed", "Invoice total exceeds the purchase order ceiling.")
+        elif po is None and _decimal(invoice.total_amount) >= Decimal("5000.00"):
+            exceptions.append(
+                _make_exception(
+                    invoice=invoice,
+                    invoice_line=None,
+                    contract=None,
+                    version=None,
+                    term=None,
+                    rule=ExceptionRule.MISSING_PO,
+                    expected=Decimal("5000.00"),
+                    billed=_decimal(invoice.total_amount),
+                    variance_pct=100.0,
+                    severity_override="high" if _decimal(invoice.total_amount) >= 25000 else "medium",
+                )
+            )
+            _set_rule(rule_results, "purchase_order", "failed", "Invoice exceeds the PO-required threshold without an authorized PO.")
+        else:
+            _set_rule(rule_results, "purchase_order", "passed" if po else "not_applicable")
 
-            quantity = _decimal(invoice_line.quantity)
-            in_range = [
-                row for row in active_rows if _within_quantity(row[0], quantity)
-            ]
-            if len(in_range) == 1:
-                term, version, contract = in_range[0]
-            elif len(in_range) == 0 and len(active_rows) == 1:
-                term, version, contract = active_rows[0]
-                matched_terms.append((invoice_line, contract, version, term))
+        mappings = metadata.get("commercial_term_mappings")
+        mappings = mappings if isinstance(mappings, dict) else {}
+        active_rows = [
+            (term, version, contract)
+            for term, version, contract in joined
+            if term_effective_on(term, invoice_date, version=version, contract=contract)
+        ]
+        for term, version, contract in active_rows:
+            contract_status = getattr(contract.status, "value", contract.status)
+            explicit_end = (
+                term.effective_to
+                or version.effective_to
+                or version.contract_end_date
+                or contract.end_date
+            )
+            if contract_status in {"expired", "terminated"} and explicit_end is None:
+                review_reason = review_reason or (
+                    f"Agreement {contract.contract_number} is {contract_status}, but no effective end date is recorded."
+                )
+                _set_rule(
+                    rule_results,
+                    "date",
+                    "requires_review",
+                    f"Agreement {contract.contract_number} has no dated expiration or termination boundary.",
+                )
+        mapped_lines: dict[UUID, tuple[ContractTermRow, ContractVersionRow, ContractRow]] = {}
+        matched_contract_ids: set[UUID] = set()
+        matched_terms: list[tuple[InvoiceLineRow, ContractTermRow, ContractVersionRow, ContractRow]] = []
+        quantity_failed = False
+        price_failed = False
+        discount_failed = False
+        date_failed = False
+        any_freight = False
+        freight_failed = False
+
+        for line in lines:
+            quantity = _decimal(line.quantity)
+            product_rows = [row for row in joined if _same_product(line, row[0])]
+            effective_rows = [row for row in active_rows if _same_product(line, row[0])]
+            mapping_id = mappings.get(str(line.id)) or mappings.get(str(line.line_no))
+            candidate_contract_ids = {row[2].id for row in effective_rows}
+            if (
+                requested_contract_id is None
+                and len(candidate_contract_ids) > 1
+                and not mapping_id
+            ):
+                review_reason = review_reason or (
+                    f"Invoice line {line.line_no} matches multiple agreements; select the governing contract and term."
+                )
+                _set_rule(rule_results, "price", "requires_review", f"Line {line.line_no} spans multiple agreements.")
+                _set_rule(rule_results, "quantity", "requires_review", f"Line {line.line_no} spans multiple agreements.")
+                continue
+            selected = next(
+                (row for row in effective_rows if str(row[0].id) == str(mapping_id)), None
+            ) if mapping_id else None
+            in_range = [row for row in effective_rows if _within_quantity(row[0], quantity)]
+            if selected is None and len(in_range) == 1:
+                selected = in_range[0]
+            elif selected is None and not in_range and len(effective_rows) == 1:
+                selected = effective_rows[0]
+            elif selected is None and not in_range and len(effective_rows) > 1:
+                closest = min(effective_rows, key=lambda row: _tier_distance(row[0], quantity))
+                term, version, contract = closest
                 expected_quantity = (
                     _decimal(term.qty_min)
                     if term.qty_min is not None and quantity < _decimal(term.qty_min)
@@ -610,125 +866,31 @@ def reconcile_invoice(
                 exceptions.append(
                     _make_exception(
                         invoice=invoice,
-                        invoice_line=invoice_line,
+                        invoice_line=line,
                         contract=contract,
                         version=version,
                         term=term,
                         rule=ExceptionRule.QUANTITY,
                         expected=expected_quantity,
                         billed=quantity,
-                        variance_amount=(
-                            quantity - expected_quantity
-                            if expected_quantity is not None
-                            else None
-                        ),
+                        measurement_variance=(quantity - expected_quantity) if expected_quantity is not None else None,
+                        variance_unit="units",
+                        severity_override="high",
                     )
                 )
-                matched_contract_ids.add(contract.id)
+                quantity_failed = True
+                review_reason = review_reason or (
+                    f"Invoice line {line.line_no} is outside every available quantity tier; map the governing term to check price."
+                )
+                _set_rule(rule_results, "quantity", "failed", f"Line {line.line_no} is outside all quantity tiers.")
+                _set_rule(rule_results, "price", "requires_review", f"Line {line.line_no} has no unique price tier.")
                 continue
-            else:
-                review_reason = (
-                    f"Invoice line {invoice_line.line_no} matches multiple contract quantity tiers; "
-                    "a reviewer must select the applicable term."
-                )
-                break
 
-            matched_terms.append((invoice_line, contract, version, term))
-
-            # Base Price & Annual Escalation Cap
-            contract_start = (
-                version.contract_start_date
-                or contract.start_date
-                or term.effective_from
-            )
-            escalation_pct = _decimal(term.escalation_pct) if term.escalation_pct is not None else None
-            base_price = _compute_escalated_price(
-                _decimal(term.unit_price),
-                escalation_pct,
-                contract_start,
-                invoice_date,
-            )
-
-            # Contractual Discount
-            discount_pct = _decimal(term.discount_pct) if term.discount_pct is not None else Decimal("0")
-            expected_price = base_price * (Decimal("100") - discount_pct) / Decimal("100")
-            billed_price = _decimal(invoice_line.unit_price)
-
-            comparison = compare_line_item(expected_price, billed_price)
-            if comparison["exception"]:
-                rule = (
-                    ExceptionRule.DISCOUNT
-                    if discount_pct and abs(billed_price - base_price) <= _PRICE_TOLERANCE
-                    else ExceptionRule.PRICE
-                )
-                variance = billed_price - expected_price
-                exceptions.append(
-                    _make_exception(
-                        invoice=invoice,
-                        invoice_line=invoice_line,
-                        contract=contract,
-                        version=version,
-                        term=term,
-                        rule=rule,
-                        expected=expected_price,
-                        billed=billed_price,
-                        variance_amount=variance * quantity,
-                        variance_pct=comparison["variance_pct"],
+            if selected is None:
+                if product_rows:
+                    term, version, contract = min(
+                        product_rows, key=lambda row: _date_distance(row[0], invoice_date)
                     )
-                )
-            matched_contract_ids.add(contract.id)
-
-        document = session.get(DocumentRow, invoice.document_id) if invoice.document_id else None
-        artifact = (
-            session.execute(
-                select(ExtractionArtifact).where(
-                    ExtractionArtifact.upload_id == document.upload_id
-                )
-            ).scalar_one_or_none()
-            if document is not None and document.upload_id is not None
-            else None
-        )
-        if review_reason is not None:
-            return _review_invoice(
-                session,
-                invoice=invoice,
-                document=document,
-                artifact=artifact,
-                reason=review_reason,
-            )
-
-        # ---------------------------------------------------------------------
-        # Rule 6: Payment Terms & Net Days Verification
-        # ---------------------------------------------------------------------
-        if invoice.due_date is not None and matched_terms:
-            payment_periods = [
-                _payment_days(term.payment_terms)
-                for _, _, _, term in matched_terms
-                if term.payment_terms
-            ]
-            known_payment_periods = {days for days in payment_periods if days is not None}
-            if known_payment_periods and any(days is None for days in payment_periods):
-                return _review_invoice(
-                    session,
-                    invoice=invoice,
-                    document=document,
-                    artifact=artifact,
-                    reason="Matched contract lines use payment terms that cannot be compared consistently.",
-                )
-            payment_periods = list(known_payment_periods)
-            if len(payment_periods) > 1:
-                return _review_invoice(
-                    session,
-                    invoice=invoice,
-                    document=document,
-                    artifact=artifact,
-                    reason="Matched contract lines specify different Net payment periods for one invoice.",
-                )
-            if payment_periods:
-                expected_days = next(iter(payment_periods))
-                billed_days = (invoice.due_date.date() - invoice_date).days
-                if billed_days != expected_days:
-                    line, contract, version, term = matched_terms[0]
                     exceptions.append(
                         _make_exception(
                             invoice=invoice,
@@ -736,35 +898,237 @@ def reconcile_invoice(
                             contract=contract,
                             version=version,
                             term=term,
-                            rule=ExceptionRule.PAYMENT_TERM,
-                            expected=Decimal(expected_days),
-                            billed=Decimal(billed_days),
-                            variance_amount=Decimal(billed_days - expected_days),
+                            rule=ExceptionRule.DATE,
+                            expected=Decimal("0.00"),
+                            billed=_decimal(line.total),
+                            variance_pct=100.0,
+                            severity_override="high",
                         )
                     )
+                    date_failed = True
+                    _set_rule(rule_results, "date", "failed", f"Line {line.line_no} has no term in force on {invoice_date.isoformat()}.")
+                else:
+                    review_reason = review_reason or (
+                        f"No product term matches invoice line {line.line_no}; map the line to a contract term."
+                    )
+                    _set_rule(rule_results, "price", "requires_review", f"Line {line.line_no} has no matching term.")
+                    _set_rule(rule_results, "quantity", "requires_review", f"Line {line.line_no} has no matching term.")
+                continue
 
-        # ---------------------------------------------------------------------
-        # Rule 5: Tax Exemption & Rate Verification
-        # ---------------------------------------------------------------------
-        if matched_terms:
-            tax_rates = [_tax_rate(term.tax_rule) for _, _, _, term in matched_terms]
-            if all(rate is not None for rate in tax_rates):
+            term, version, contract = selected
+            mapped_lines[line.id] = selected
+            matched_contract_ids.add(contract.id)
+            matched_terms.append((line, term, version, contract))
+            if not _within_quantity(term, quantity):
+                expected_quantity = (
+                    _decimal(term.qty_min)
+                    if term.qty_min is not None and quantity < _decimal(term.qty_min)
+                    else _decimal(term.qty_max)
+                    if term.qty_max is not None and quantity > _decimal(term.qty_max)
+                    else None
+                )
+                exceptions.append(
+                    _make_exception(
+                        invoice=invoice,
+                        invoice_line=line,
+                        contract=contract,
+                        version=version,
+                        term=term,
+                        rule=ExceptionRule.QUANTITY,
+                        expected=expected_quantity,
+                        billed=quantity,
+                        measurement_variance=(quantity - expected_quantity) if expected_quantity is not None else None,
+                        variance_unit="units",
+                        severity_override="high",
+                    )
+                )
+                quantity_failed = True
+                _set_rule(rule_results, "quantity", "failed", f"Line {line.line_no} quantity is outside the selected bracket.")
+            else:
+                _set_rule(rule_results, "quantity", "passed")
+
+            if term.currency.upper() != invoice.currency.upper():
+                review_reason = review_reason or (
+                    f"Invoice currency {invoice.currency} differs from contract currency {term.currency} on line {line.line_no}."
+                )
+                _set_rule(rule_results, "price", "requires_review", f"Currency mismatch on line {line.line_no}.")
+                continue
+
+            contract_start = version.contract_start_date or contract.start_date or term.effective_from
+            evaluated = evaluate_invoice_line(
+                quantity=line.quantity,
+                billed_unit_price=line.unit_price,
+                billed_line_total=line.total,
+                term=term,
+                invoice_date=invoice_date,
+                contract_start_date=contract_start,
+            )
+            if evaluated["price_exception"]:
+                rule = ExceptionRule.DISCOUNT if evaluated["discount_omitted"] else ExceptionRule.PRICE
+                variance = _decimal(evaluated["variance_amount"])
+                exceptions.append(
+                    _make_exception(
+                        invoice=invoice,
+                        invoice_line=line,
+                        contract=contract,
+                        version=version,
+                        term=term,
+                        rule=rule,
+                        expected=_decimal(evaluated["authorized_unit_price"]),
+                        billed=_decimal(line.unit_price),
+                        variance_amount=variance,
+                        variance_pct=evaluated["variance_pct"],
+                    )
+                )
+                price_failed = price_failed or rule == ExceptionRule.PRICE
+                discount_failed = discount_failed or rule == ExceptionRule.DISCOUNT
+                _set_rule_results = "discount" if rule == ExceptionRule.DISCOUNT else "price"
+                _set_rule(rule_results, _set_rule_results, "failed", f"Line {line.line_no} exceeds its authorized unit price.")
+            else:
+                _set_rule(rule_results, "price", "passed")
+                _set_rule(
+                    rule_results,
+                    "discount",
+                    "passed" if _decimal(term.discount_pct) > 0 else "not_applicable",
+                )
+
+        if not date_failed:
+            _set_rule(rule_results, "date", "passed")
+        if not quantity_failed and rule_results["quantity"]["status"] == "pending":
+            _set_rule(rule_results, "quantity", "not_applicable" if not lines else "passed")
+        if not price_failed and rule_results["price"]["status"] == "pending":
+            _set_rule(rule_results, "price", "passed")
+        if not discount_failed and rule_results["discount"]["status"] == "pending":
+            has_discount = any(_decimal(term.discount_pct) > 0 for _, term, _, _ in matched_terms)
+            _set_rule(rule_results, "discount", "passed" if has_discount else "not_applicable")
+
+        # Freight uses only terms that apply to this invoice date and selected agreement.
+        line_contract = next(iter(matched_contract_ids)) if len(matched_contract_ids) == 1 else None
+        if line_contract is None and requested_contract_id is not None:
+            line_contract = requested_contract_id
+        for line in lines:
+            if not _is_freight_line(line):
+                continue
+            any_freight = True
+            applicable_freight_terms = [
+                row
+                for row in active_rows
+                if row[2].id == line_contract
+            ] if line_contract is not None else []
+            if line_contract is None:
+                review_reason = review_reason or "Select the agreement governing freight terms."
+                _set_rule(rule_results, "freight", "requires_review", "Select the agreement governing freight terms.")
+                continue
+            freight_texts = [
+                row[0].freight_terms
+                for row in applicable_freight_terms
+                if (row[0].freight_terms or "").strip()
+            ]
+            freight_result = evaluate_freight_terms(freight_texts, line.total)
+            if freight_result["status"] == "requires_review":
+                review_reason = review_reason or "The effective agreement does not specify who pays freight."
+                _set_rule(rule_results, "freight", "requires_review", "Freight responsibility is missing from effective terms.")
+                continue
+            if freight_result["status"] == "failed":
+                freight_row = next(
+                    row for row in applicable_freight_terms
+                    if (row[0].freight_terms or "").strip()
+                )
+                term, version, contract = freight_row
+                exceptions.append(
+                    _make_exception(
+                        invoice=invoice,
+                        invoice_line=line,
+                        contract=contract,
+                        version=version,
+                        term=term,
+                        rule=ExceptionRule.FREIGHT,
+                        expected=_decimal(freight_result["expected_amount"]),
+                        billed=_decimal(line.total),
+                        variance_amount=_decimal(freight_result["variance_amount"]),
+                        variance_pct=100.0,
+                        severity_override="medium",
+                    )
+                )
+                freight_failed = True
+                _set_rule(rule_results, "freight", "failed", f"Line {line.line_no} bills freight despite the effective included-freight term.")
+            elif freight_result["status"] == "passed":
+                _set_rule(rule_results, "freight", "passed")
+            else:
+                review_reason = review_reason or "Freight language needs reviewer interpretation."
+                _set_rule(rule_results, "freight", "requires_review", "Freight responsibility could not be determined.")
+        if not any_freight and rule_results["freight"]["status"] == "pending":
+            _set_rule(rule_results, "freight", "not_applicable")
+
+        # Payment checks report days as measurement, never as monetary exposure.
+        if invoice.due_date is None:
+            _set_rule(rule_results, "payment_term", "not_applicable")
+        else:
+            payment_terms = [term.payment_terms for _, term, _, _ in matched_terms]
+            if not payment_terms:
+                _set_rule(rule_results, "payment_term", "requires_review", "No matched term provides a payment rule.")
+                review_reason = review_reason or "Payment terms could not be evaluated because no commercial line was matched."
+            else:
+                parsed_periods = [_payment_days(value) for value in payment_terms]
+                if any(value is None for value in parsed_periods):
+                    _set_rule(rule_results, "payment_term", "requires_review", "A payment rule is not a recognized Net N period.")
+                    review_reason = review_reason or "Contract payment language needs review before due-date compliance can be confirmed."
+                elif len(set(parsed_periods)) > 1:
+                    _set_rule(rule_results, "payment_term", "requires_review", "Matched terms specify different payment periods.")
+                    review_reason = review_reason or "Matched contract lines specify different payment periods."
+                else:
+                    expected_days = int(parsed_periods[0])
+                    billed_days = (invoice.due_date.date() - invoice_date).days
+                    if billed_days != expected_days:
+                        line, term, version, contract = matched_terms[0]
+                        exceptions.append(
+                            _make_exception(
+                                invoice=invoice,
+                                invoice_line=line,
+                                contract=contract,
+                                version=version,
+                                term=term,
+                                rule=ExceptionRule.PAYMENT_TERM,
+                                expected=Decimal(expected_days),
+                                billed=Decimal(billed_days),
+                                measurement_variance=Decimal(billed_days - expected_days),
+                                variance_unit="days",
+                            )
+                        )
+                        _set_rule(rule_results, "payment_term", "failed", f"Due date is {billed_days} days after invoice date; terms allow {expected_days} days.")
+                    else:
+                        _set_rule(rule_results, "payment_term", "passed")
+
+        # Unparseable contractual tax language is visible as requiring review.
+        if not matched_terms:
+            _set_rule(rule_results, "tax", "requires_review", "No matched terms are available for tax evaluation.")
+            review_reason = review_reason or "Tax terms could not be evaluated because no commercial line was matched."
+        else:
+            tax_rules = [term.tax_rule for _, term, _, _ in matched_terms]
+            parsed_rates = [tax_rate(value) for value in tax_rules]
+            if (
+                all(rate is None for rate in parsed_rates)
+                and all(not (value or "").strip() for value in tax_rules)
+                and _decimal(invoice.tax_amount) == 0
+            ):
+                _set_rule(rule_results, "tax", "not_applicable")
+            elif any(rate is None for rate in parsed_rates):
+                _set_rule(rule_results, "tax", "requires_review", "One or more tax rules could not be parsed consistently.")
+                review_reason = review_reason or "Tax rule language needs review before tax compliance can be confirmed."
+            else:
                 expected_tax = sum(
                     (
                         _decimal(line.total) * rate
-                        for (line, _, _, _), rate in zip(matched_terms, tax_rates, strict=True)
+                        for (line, _, _, _), rate in zip(matched_terms, parsed_rates, strict=True)
                         if rate is not None
                     ),
                     Decimal("0"),
-                )
-                billed_tax = _decimal(invoice.tax_amount)
-                if abs(expected_tax - billed_tax) > _PRICE_TOLERANCE:
-                    line, contract, version, term = matched_terms[0]
-                    tax_variance_pct = (
-                        float((billed_tax - expected_tax) / expected_tax * Decimal("100"))
-                        if expected_tax != 0
-                        else 100.0
-                    )
+                ).quantize(Decimal("0.01"))
+                billed_tax = _decimal(invoice.tax_amount).quantize(Decimal("0.01"))
+                tax_variance = billed_tax - expected_tax
+                if abs(tax_variance) > PRICE_TOLERANCE:
+                    line, term, version, contract = matched_terms[0]
+                    pct = float(tax_variance / expected_tax * 100) if expected_tax else 100.0
                     exceptions.append(
                         _make_exception(
                             invoice=invoice,
@@ -775,79 +1139,137 @@ def reconcile_invoice(
                             rule=ExceptionRule.TAX,
                             expected=expected_tax,
                             billed=billed_tax,
-                            variance_amount=billed_tax - expected_tax,
-                            variance_pct=tax_variance_pct,
+                            variance_amount=tax_variance,
+                            variance_pct=pct,
                         )
                     )
+                    _set_rule(rule_results, "tax", "failed", "Billed tax differs from the tax calculation using matched commercial terms.")
+                else:
+                    _set_rule(rule_results, "tax", "passed")
 
-        if len(matched_contract_ids) == 1:
+        if (
+            len(matched_contract_ids) == 1
+            and invoice.contract_id is None
+            and review_reason is None
+            and len(mapped_lines) == len(lines)
+        ):
             invoice.contract_id = next(iter(matched_contract_ids))
-        for exception in exceptions:
-            session.add(exception)
+            metadata["contract_link_source"] = "audit_inferred"
+            invoice.extra = metadata
+        for rule, result in rule_results.items():
+            if result["status"] == "pending":
+                _set_rule(rule_results, rule, "not_applicable")
+        state = "needs_review" if review_reason else "completed"
+        return _finalize_run(
+            session,
+            invoice=invoice,
+            run=run,
+            exceptions=exceptions,
+            rule_results=rule_results,
+            state=state,
+            reason=review_reason,
+        )
 
-        # Update invoice status and metadata
-        invoice.status = "flagged" if exceptions else "matched"
-        total_discrepancy = sum(abs(e.variance_amount or 0) for e in exceptions)
-        metadata["commercial_reconciled_at"] = datetime.now(UTC).isoformat()
-        metadata["commercial_exception_count"] = len(exceptions)
-        metadata["total_discrepancy_amount"] = float(total_discrepancy)
-        invoice.extra = metadata
-        session.commit()
 
-        if exceptions:
-            try:
-                from zellovest_workers.tasks.decision_packets import (
-                    precompute_ap_investigation_packet,
+def _record_failed_run(tenant_id: str, invoice_id: str, error_class: str) -> None:
+    """Persist a failed run after rolling back an unexpected audit error."""
+    try:
+        invoice_uuid = UUID(invoice_id)
+        with Session(get_sync_engine()) as session:
+            invoice = session.execute(
+                select(InvoiceRow).where(
+                    InvoiceRow.id == invoice_uuid,
+                    InvoiceRow.tenant_id == tenant_id,
                 )
-
-                for exc_row in exceptions:
-                    precompute_ap_investigation_packet.delay(
-                        tenant_id=tenant_id,
-                        exception_id=str(exc_row.id),
-                    )
-            except Exception as pkt_exc:
-                logger.warning(
-                    "ap_investigation_packet_enqueue_failed",
-                    tenant_id=tenant_id,
-                    invoice_id=invoice_id,
-                    error_class=type(pkt_exc).__name__,
+            ).scalar_one_or_none()
+            if invoice is None:
+                return
+            lines = session.execute(
+                select(InvoiceLineRow).where(
+                    InvoiceLineRow.invoice_id == invoice.id,
+                    InvoiceLineRow.tenant_id == tenant_id,
                 )
-
-        logger.info(
-            "reconcile_completed",
+            ).scalars().all()
+            fingerprint = _fingerprint(invoice, lines, [], [], None)
+            run = ReconciliationAuditRun(
+                tenant_id=tenant_id,
+                invoice_id=invoice.id,
+                input_fingerprint=fingerprint,
+                rule_version=_RULE_VERSION,
+                status="failed",
+                review_reason=f"Audit worker failed ({error_class}).",
+                rule_results={rule: {"status": "requires_review", "details": []} for rule in _RULES},
+                completed_at=datetime.now(UTC),
+            )
+            session.add(run)
+            session.flush()
+            invoice.current_reconciliation_run_id = run.id
+            invoice.reconciliation_status = "failed"
+            session.commit()
+    except Exception as exc:
+        logger.error(
+            "reconcile_failed_state_write_failed",
             tenant_id=tenant_id,
             invoice_id=invoice_id,
-            contract_id=str(invoice.contract_id) if invoice.contract_id else None,
-            exception_count=len(exceptions),
-            total_discrepancy=float(total_discrepancy),
+            error_class=type(exc).__name__,
         )
-        return {
-            "tenant_id": tenant_id,
-            "invoice_id": invoice_id,
-            "status": "flagged" if exceptions else "matched",
-            "contract_id": str(invoice.contract_id) if invoice.contract_id else None,
-            "exception_count": len(exceptions),
-            "total_discrepancy_amount": float(total_discrepancy),
-        }
+
+
+@celery_app.task(
+    name="zellovest.workers.tasks.ap_audit.reconcile_invoice",
+    queue=QUEUE_ANALYTICS,
+    max_retries=3,
+)
+def reconcile_invoice(tenant_id: str, invoice_id: str, force: bool = False) -> dict[str, Any]:
+    """Run or safely skip a point-in-time invoice reconciliation."""
+    try:
+        return _run_reconciliation(tenant_id, invoice_id, force=force)
+    except Exception as exc:
+        logger.exception(
+            "reconcile_failed",
+            tenant_id=tenant_id,
+            invoice_id=invoice_id,
+            error_class=type(exc).__name__,
+        )
+        _record_failed_run(tenant_id, invoice_id, type(exc).__name__)
+        raise
 
 
 @celery_app.task(name="zellovest.workers.tasks.ap_audit.reconcile_vendor", queue=QUEUE_ANALYTICS)
 def reconcile_vendor(tenant_id: str, vendor_id: str) -> dict[str, Any]:
-    """Queue reconciliation for invoices that have not yet been audited."""
+    """Recheck all vendor invoices; input fingerprints skip unchanged results."""
     logger.info("reconcile_vendor_started", tenant_id=tenant_id, vendor_id=vendor_id)
     engine = get_sync_engine()
     with Session(engine) as session:
+        invalidated = session.execute(
+            update(InvoiceRow)
+            .where(
+                InvoiceRow.tenant_id == tenant_id,
+                InvoiceRow.vendor_id == UUID(vendor_id),
+            )
+            .values(reconciliation_status="pending")
+            .execution_options(synchronize_session=False)
+        )
         invoice_ids = session.execute(
             select(InvoiceRow.id).where(
                 InvoiceRow.tenant_id == tenant_id,
                 InvoiceRow.vendor_id == UUID(vendor_id),
             )
         ).scalars().all()
+        session.commit()
+        logger.info(
+            "reconcile_vendor_audits_invalidated",
+            tenant_id=tenant_id,
+            vendor_id=vendor_id,
+            affected_invoice_count=max(0, invalidated.rowcount or 0),
+        )
+    queued = 0
     for current_invoice_id in invoice_ids:
         reconcile_invoice.delay(tenant_id, str(current_invoice_id))
+        queued += 1
     return {
         "tenant_id": tenant_id,
         "vendor_id": vendor_id,
         "status": "queued",
-        "invoice_count": len(invoice_ids),
+        "invoice_count": queued,
     }

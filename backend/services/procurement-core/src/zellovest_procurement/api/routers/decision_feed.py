@@ -49,6 +49,10 @@ from zellovest_shared.logging_conf import get_logger
 from zellovest_shared.pricing import to_decimal
 
 from zellovest_procurement.api.deps import get_db_session, get_optional_user
+from zellovest_procurement.services.ap_reconciliation import (
+    current_audit_recovery,
+    is_current_exception,
+)
 from zellovest_procurement.schemas.decision_feed import (
     DecisionFeedRefreshResponse,
     DecisionFeedResponse,
@@ -313,6 +317,7 @@ async def get_packet_by_entity(
         return _serialize_packet(packet)
 
     def _build_sync(sync_sess: Any) -> DecisionPacket | None:
+        """Build and commit a decision packet in the synchronous session."""
         built: DecisionPacket | None = None
         if entity_type == ENTITY_EXCEPTION:
             built = build_ap_investigation_packet_sync(sync_sess, active_tenant, entity_id)
@@ -402,6 +407,19 @@ async def execute_decision_packet_action(
             )
         )
         if body.action in {"acknowledge", "resolve", "dismiss"} and exc is not None:
+            inv = await session.scalar(
+                select(Invoice).where(
+                    Invoice.id == exc.invoice_id,
+                    Invoice.tenant_id == active_tenant,
+                )
+            )
+            if inv is None:
+                raise HTTPException(status_code=404, detail="Invoice not found")
+            if not is_current_exception(inv, exc):
+                raise HTTPException(
+                    status_code=409,
+                    detail="This finding belongs to a superseded audit run.",
+                )
             new_status = (
                 ExceptionStatus.ACKNOWLEDGED
                 if body.action == "acknowledge"
@@ -411,37 +429,26 @@ async def execute_decision_packet_action(
             )
             exc.status = new_status
             exc.resolved_at = now if body.action in {"resolve", "dismiss"} else None
-            if body.action in {"resolve", "dismiss"}:
-                remaining_open = (
-                    await session.scalar(
-                        select(func.count(ReconciliationException.id)).where(
-                            ReconciliationException.invoice_id == exc.invoice_id,
-                            ReconciliationException.tenant_id == active_tenant,
-                            ReconciliationException.id != exc.id,
-                            ReconciliationException.status.in_(
-                                [ExceptionStatus.OPEN, ExceptionStatus.ACKNOWLEDGED]
-                            ),
-                        )
-                    )
-                    or 0
-                )
-                if remaining_open == 0:
-                    inv = await session.get(Invoice, exc.invoice_id)
-                    if inv is not None:
-                        inv.status = "approved"
-            if body.action == "resolve" and exc.variance_amount:
-                inv = await session.get(Invoice, exc.invoice_id)
-                savings_entry_id = await _stage_potential_savings_if_needed(
+            if body.action == "resolve":
+                recovery = await current_audit_recovery(
                     session,
                     tenant_id=active_tenant,
-                    source_type="overbill",
-                    source_id=exc.id,
-                    vendor_id=inv.vendor_id if inv else packet.vendor_id,
-                    amount=abs(to_decimal(exc.variance_amount)),
-                    currency=inv.currency if inv else packet.currency,
-                    kind=SavingsKind.HARD_CASH,
-                    notes=body.notes or f"Resolved AP exception on {packet.title}",
+                    invoice=inv,
+                    trigger_exception=exc,
                 )
+                if recovery is not None:
+                    source_id, exposure = recovery
+                    savings_entry_id = await _stage_potential_savings_if_needed(
+                        session,
+                        tenant_id=active_tenant,
+                        source_type="overbill_audit",
+                        source_id=source_id,
+                        vendor_id=inv.vendor_id,
+                        amount=exposure,
+                        currency=inv.currency,
+                        kind=SavingsKind.HARD_CASH,
+                        notes=body.notes or f"Net supported recovery for AP audit {source_id}",
+                    )
             message = f"Exception marked {new_status.value}."
 
     elif packet.entity_type == ENTITY_MAVERICK_ALERT:

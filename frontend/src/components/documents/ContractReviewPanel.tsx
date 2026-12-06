@@ -22,6 +22,7 @@ type TermForm = {
     effective_from: string;
     effective_to: string;
     escalation_pct: string;
+    escalation_mode: 'cap' | 'fixed';
     payment_terms: string;
     freight_terms: string;
     tax_rule: string;
@@ -94,6 +95,7 @@ function newTerm(defaultDate = ''): TermForm {
         effective_from: defaultDate,
         effective_to: '',
         escalation_pct: '',
+        escalation_mode: 'cap',
         payment_terms: '',
         freight_terms: '',
         tax_rule: '',
@@ -125,6 +127,7 @@ function initializeForm(
             effective_from: dateInput(term.effective_from || startDate),
             effective_to: dateInput(term.effective_to),
             escalation_pct: text(term.escalation_pct),
+            escalation_mode: text(term.escalation_mode || 'cap') === 'fixed' ? 'fixed' : 'cap',
             payment_terms: text(term.payment_terms),
             freight_terms: text(term.freight_terms),
             tax_rule: text(term.tax_rule),
@@ -210,6 +213,7 @@ function toRequest(form: ReviewForm): ContractReviewCommitRequest {
             effective_from: term.effective_from,
             effective_to: term.effective_to || null,
             escalation_pct: optionalNumber(term.escalation_pct),
+            escalation_mode: term.escalation_mode,
             payment_terms: term.payment_terms.trim(),
             freight_terms: term.freight_terms.trim(),
             tax_rule: term.tax_rule.trim(),
@@ -652,7 +656,14 @@ export function ContractReviewPanel({
                                     <Field label="Discount (%)" type="number" step="0.01" value={term.discount_pct} onChange={(value) => updateTerm(index, 'discount_pct', value)} />
                                     <Field label="Effective date" type="date" value={term.effective_from} required onChange={(value) => updateTerm(index, 'effective_from', value)} />
                                     <Field label="Expiration date" type="date" value={term.effective_to} onChange={(value) => updateTerm(index, 'effective_to', value)} />
-                                    <Field label="Escalation cap (%)" type="number" step="0.01" value={term.escalation_pct} onChange={(value) => updateTerm(index, 'escalation_pct', value)} />
+                                    <Field label="Annual escalation (%)" type="number" step="0.01" value={term.escalation_pct} onChange={(value) => updateTerm(index, 'escalation_pct', value)} />
+                                    <label style={{ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: 0 }}>
+                                        <span style={{ color: 'var(--text-secondary)', fontSize: '12px', fontWeight: 600 }}>Escalation meaning</span>
+                                        <select value={term.escalation_mode} onChange={(event) => updateTerm(index, 'escalation_mode', event.target.value as TermForm['escalation_mode'])} style={inputStyle}>
+                                            <option value="cap">Maximum authorized price</option>
+                                            <option value="fixed">Required anniversary price</option>
+                                        </select>
+                                    </label>
                                     <Field label="Payment terms" value={term.payment_terms} onChange={(value) => updateTerm(index, 'payment_terms', value)} />
                                     <Field label="Freight terms" value={term.freight_terms} onChange={(value) => updateTerm(index, 'freight_terms', value)} />
                                     <Field label="Tax terms" value={term.tax_rule} onChange={(value) => updateTerm(index, 'tax_rule', value)} />
