@@ -20,6 +20,7 @@ import redis
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from zellovest_procurement.api.routers import contracts as procurement_contracts
 from zellovest_procurement.api.routers.compliance import router as compliance_router
 from zellovest_procurement.api.routers.decision_feed import router as decision_feed_router
 from zellovest_procurement.api.routers.maverick import router as maverick_router
@@ -103,6 +104,8 @@ def create_app(settings=None) -> FastAPI:
     app.include_router(uploads.router, prefix=prefix, tags=["uploads"])
     app.include_router(documents.router, prefix=prefix, tags=["documents"])
     app.include_router(vendors.router, prefix=prefix, tags=["vendors"])
+    app.include_router(procurement_contracts.vendor_router, prefix=prefix, tags=["contracts"])
+    app.include_router(procurement_contracts.router, prefix=prefix, tags=["contracts"])
     app.include_router(compliance_router, prefix=prefix, tags=["compliance"])
     # The frontend proxies every ``/api/v1/*`` call to this service, so the
     # procurement-core maverick-spend router is mounted here too (same pattern

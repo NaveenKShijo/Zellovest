@@ -151,7 +151,7 @@ def _map_vendor_row(row: dict[str, Any]) -> VendorResponse:
         meta = {}
 
     categories: list[str] = []
-    if meta.get("categories") and isinstance(meta["categories"], list):
+    if isinstance(meta.get("categories"), list):
         categories = [str(c) for c in meta["categories"] if c]
     elif db_category:
         categories = [db_category]
@@ -581,21 +581,58 @@ async def update_vendor(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Vendor {vendor_id} not found")
 
     existing_dict = dict(existing)
-    name = body.name or body.canonicalName or existing_dict["name"]
-    domain = body.domain if body.domain is not None else existing_dict.get("domain")
-    category = body.category or (body.categories[0] if body.categories else existing_dict.get("category"))
-    payment_terms = body.payment_terms or body.paymentTerms or body.customPaymentTerms or existing_dict.get("payment_terms")
-    status_val = body.status or existing_dict.get("status")
+    provided = body.model_fields_set
+    requested_name = body.name if body.name is not None else body.canonicalName
+    name = requested_name.strip() if requested_name is not None else existing_dict["name"]
+    if not name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Vendor name cannot be empty",
+        )
+
+    if "domain" in provided:
+        domain = body.domain.strip() if body.domain and body.domain.strip() else None
+    else:
+        domain = existing_dict.get("domain")
 
     meta = existing_dict.get("metadata") or {}
     if not isinstance(meta, dict):
         meta = {}
-    if body.metadata:
+    if body.metadata is not None:
         meta.update(body.metadata)
-    if body.primaryContact:
-        meta["primaryContact"] = body.primaryContact.model_dump()
-    if body.categories:
+    if "primaryContact" in provided:
+        contact = body.primaryContact.model_dump(exclude_none=True) if body.primaryContact else {}
+        if any(str(value).strip() for value in contact.values() if value is not None):
+            meta["primaryContact"] = contact
+        else:
+            meta.pop("primaryContact", None)
+            meta.pop("primary_contact", None)
+    if "categories" in provided and body.categories is not None:
         meta["categories"] = body.categories
+
+    if "category" in provided:
+        category = body.category
+    elif "categories" in provided and body.categories is not None:
+        category = body.categories[0] if body.categories else None
+    else:
+        category = existing_dict.get("category")
+
+    requested_terms = (
+        body.payment_terms if body.payment_terms is not None else body.paymentTerms
+    )
+    if requested_terms == "custom":
+        payment_terms = (
+            body.customPaymentTerms
+            if body.customPaymentTerms is not None
+            else existing_dict.get("payment_terms")
+        )
+    elif requested_terms is not None:
+        payment_terms = requested_terms
+    elif "customPaymentTerms" in provided and body.customPaymentTerms is not None:
+        payment_terms = body.customPaymentTerms
+    else:
+        payment_terms = existing_dict.get("payment_terms")
+    status_val = body.status if body.status is not None else existing_dict.get("status")
 
     import json
     now = datetime.now(UTC)
@@ -626,6 +663,12 @@ async def update_vendor(
         },
     )
     await session.commit()
+    logger.info(
+        "vendor_updated",
+        tenant_id=eff_tenant,
+        vendor_id=vendor_id,
+        updated_fields=sorted(provided),
+    )
     return await get_vendor(vendor_id, tenant_id=eff_tenant, user=user, session=session)
 
 

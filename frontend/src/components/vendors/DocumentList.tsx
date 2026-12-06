@@ -221,6 +221,24 @@ export function DocumentList({ documents, isLoading, onDelete, onView }: Documen
                 </td>
                 <td style={{ padding: '14px 16px', textAlign: 'right' }}>
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                    {onView && (
+                      <button
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); onView(doc); }}
+                        style={{
+                          padding: '6px 10px',
+                          borderRadius: 'var(--radius-sm)',
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          color: 'var(--color-brand)',
+                          backgroundColor: 'var(--bg-surface-tint)',
+                          border: '1px solid var(--border-tint)',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        View
+                      </button>
+                    )}
                     {doc.storageUrl && (
                       <a
                         href={doc.storageUrl}

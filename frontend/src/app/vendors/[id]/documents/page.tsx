@@ -1,132 +1,131 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useParams } from 'next/navigation';
-import { Document } from '@/types';
+import { useParams, useRouter } from 'next/navigation';
+import { Document, DocumentType } from '@/types';
+import { useApi } from '@/lib/api';
+import { toVendorDocument } from '@/lib/vendorDocuments';
 import { DocumentList } from '@/components/vendors/DocumentList';
 
-const MOCK_DOCUMENTS: Document[] = [
-  {
-    id: 'doc_001',
-    vendorId: 'ven_001',
-    documentType: 'contract',
-    fileName: 'Salesforce_MSA_2024.pdf',
-    fileSize: 2457600,
-    mimeType: 'application/pdf',
-    pageCount: 24,
-    extractionStatus: 'completed',
-    extractionConfidence: 0.94,
-    storageUrl: '#',
-    uploadedBy: 'Sarah Chen',
-    uploadedAt: '2025-01-15T10:30:00Z',
-  },
-  {
-    id: 'doc_002',
-    vendorId: 'ven_001',
-    documentType: 'amendment',
-    fileName: 'Salesforce_Amendment_1.pdf',
-    fileSize: 512000,
-    mimeType: 'application/pdf',
-    pageCount: 6,
-    extractionStatus: 'completed',
-    extractionConfidence: 0.91,
-    storageUrl: '#',
-    uploadedBy: 'Sarah Chen',
-    uploadedAt: '2025-01-15T11:00:00Z',
-  },
-  {
-    id: 'doc_003',
-    vendorId: 'ven_001',
-    documentType: 'invoice',
-    fileName: 'INV-2025-045.pdf',
-    fileSize: 384000,
-    mimeType: 'application/pdf',
-    pageCount: 2,
-    extractionStatus: 'completed',
-    extractionConfidence: 0.97,
-    storageUrl: '#',
-    uploadedBy: 'AP Team',
-    uploadedAt: '2025-08-15T14:00:00Z',
-  },
+const DOCUMENT_FILTERS: Array<{ value: 'all' | DocumentType; label: string }> = [
+  { value: 'all', label: 'All files' },
+  { value: 'contract', label: 'Contracts' },
+  { value: 'invoice', label: 'Invoices' },
+  { value: 'purchase_order', label: 'Purchase orders' },
+  { value: 'amendment', label: 'Amendments' },
+  { value: 'vendor_policy', label: 'Policies' },
+  { value: 'other', label: 'Other' },
 ];
 
 export default function VendorDocumentsPage() {
   const params = useParams();
+  const router = useRouter();
   const vendorId = params.id as string;
+  const api = useApi();
   const [showUpload, setShowUpload] = useState(false);
+  const [documents, setDocuments] = useState<Document[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [documentFilter, setDocumentFilter] = useState<'all' | DocumentType>('all');
+  const [refreshKey, setRefreshKey] = useState(0);
 
-  const documents = MOCK_DOCUMENTS.filter(d => d.vendorId === vendorId);
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    api.documents.listByVendor(vendorId)
+      .then((rows) => {
+        if (!active) return;
+        setDocuments(rows.map(toVendorDocument));
+        setError(null);
+      })
+      .catch((caught) => {
+        if (!active) return;
+        setError(caught instanceof Error ? caught.message : 'Unable to load vendor documents.');
+      })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [api, vendorId, refreshKey]);
+
+  const closeUpload = useCallback(() => {
+    setShowUpload(false);
+    setRefreshKey((key) => key + 1);
+  }, []);
+  const visibleDocuments = documentFilter === 'all'
+    ? documents
+    : documents.filter((document) => document.documentType === documentFilter);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
-        <h2 style={{ fontSize: '20px', fontWeight: 700, color: 'var(--text-primary)' }}>Documents ({documents.length})</h2>
+        <h2 style={{ fontSize: '20px', fontWeight: 700, color: 'var(--text-primary)' }}>
+          Documents ({documents.length})
+        </h2>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
           <Link
             href={`/documents?vendor=${encodeURIComponent(vendorId)}`}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '8px',
-              padding: '10px 16px',
-              borderRadius: 'var(--radius-md)',
-              backgroundColor: 'var(--bg-surface-tint)',
-              color: 'var(--color-brand)',
-              border: '1px solid var(--border-tint)',
-              fontSize: '13px',
-              fontWeight: 600,
-              textDecoration: 'none',
-            }}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '10px 16px', borderRadius: 'var(--radius-md)', backgroundColor: 'var(--bg-surface-tint)', color: 'var(--color-brand)', border: '1px solid var(--border-tint)', fontSize: '13px', fontWeight: 600, textDecoration: 'none' }}
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-            </svg>
             Open in Document Explorer
           </Link>
           <button
-          onClick={() => setShowUpload(true)}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '8px',
-            padding: '10px 16px',
-            borderRadius: 'var(--radius-md)',
-            backgroundColor: 'var(--color-brand)',
-            color: '#FFFFFF',
-            fontSize: '13px',
-            fontWeight: 600,
-          }}
-          onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = 'var(--color-brand-hover)')}
-          onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'var(--color-brand)')}
-        >
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-            <polyline points="17 8 12 3 7 8" />
-            <line x1="12" y1="3" x2="12" y2="15" />
-          </svg>
-          Upload Document
+            type="button"
+            onClick={() => setShowUpload(true)}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', padding: '10px 16px', borderRadius: 'var(--radius-md)', backgroundColor: 'var(--color-brand)', color: '#FFFFFF', fontSize: '13px', fontWeight: 600 }}
+            onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = 'var(--color-brand-hover)')}
+            onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'var(--color-brand)')}
+          >
+            Upload Document
           </button>
         </div>
       </div>
+
+      <div role="tablist" aria-label="Filter documents by type" style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+        {DOCUMENT_FILTERS.map((filter) => {
+          const selected = documentFilter === filter.value;
+          const count = filter.value === 'all'
+            ? documents.length
+            : documents.filter((document) => document.documentType === filter.value).length;
+          return (
+            <button
+              key={filter.value}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              onClick={() => setDocumentFilter(filter.value)}
+              style={{ padding: '8px 12px', borderRadius: 'var(--radius-full)', border: `1px solid ${selected ? 'var(--color-brand)' : 'var(--border-subtle)'}`, background: selected ? 'var(--color-brand-subtle)' : 'var(--bg-surface)', color: selected ? 'var(--color-brand)' : 'var(--text-secondary)', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
+            >
+              {filter.label} ({count})
+            </button>
+          );
+        })}
+      </div>
+
+      {error && (
+        <div role="alert" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, padding: '12px 16px', borderRadius: 'var(--radius-md)', backgroundColor: 'rgba(239, 68, 68, 0.1)', color: 'var(--color-danger)' }}>
+          <span>{error}</span>
+          <button type="button" onClick={() => setRefreshKey((key) => key + 1)}>Retry</button>
+        </div>
+      )}
+      <DocumentList
+        documents={visibleDocuments}
+        isLoading={loading}
+        onView={(document) => router.push(`/documents/${document.id}`)}
+      />
 
       {showUpload && (
         <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(50, 4, 13, 0.65)', backdropFilter: 'blur(3px)', zIndex: 100, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '24px' }}>
           <div style={{ width: '100%', maxWidth: '560px', backgroundColor: '#FFFFFF', borderRadius: 'var(--radius-lg)', boxShadow: 'var(--shadow-lg)', overflow: 'hidden' }}>
             <div style={{ padding: '20px 24px', borderBottom: '1px solid var(--border-subtle)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <h3 style={{ fontSize: '18px', fontWeight: 700, color: 'var(--text-primary)' }}>Upload Document</h3>
-              <button onClick={() => setShowUpload(false)} style={{ padding: '8px', borderRadius: 'var(--radius-sm)', color: 'var(--text-muted)' }} onMouseEnter={(e) => e.currentTarget.style.color = 'var(--text-primary)'}>
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
-              </button>
+              <button type="button" onClick={closeUpload} aria-label="Close upload dialog">×</button>
             </div>
             <div style={{ padding: '24px' }}>
-              <UploadModal vendorId={vendorId} onClose={() => setShowUpload(false)} />
+              <UploadModal vendorId={vendorId} onClose={closeUpload} />
             </div>
           </div>
         </div>
       )}
-
-      <DocumentList documents={documents} />
     </div>
   );
 }

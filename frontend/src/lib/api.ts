@@ -15,6 +15,7 @@ import {
   Document,
   DocumentListParams,
   DocumentListResponse,
+  DocumentRecord,
   DocumentDetail,
   DocumentFileResponse,
   ContractReviewCommitRequest,
@@ -404,21 +405,30 @@ export function useApi() {
       update: (id: string, data: Partial<Vendor>) =>
         request<Vendor>(`/v1/vendors/${id}`, {
           method: 'PATCH',
-          body: JSON.stringify(data),
+          body: JSON.stringify({
+            name: data.canonicalName,
+            canonicalName: data.canonicalName,
+            domain: data.domain?.trim() || null,
+            categories: data.categories,
+            paymentTerms: data.paymentTerms,
+            customPaymentTerms: data.customPaymentTerms,
+            status: data.status,
+            primaryContact: data.primaryContact,
+          }),
         }),
       delete: (id: string) => request<void>(`/v1/vendors/${id}`, { method: 'DELETE' }),
     },
     contracts: {
-      listByVendor: (vendorId: string) => request<VendorContractLine[]>(`/vendors/${vendorId}/contracts`),
-      history: (contractId: string) => request<ContractHistory>(`/contracts/${contractId}/history`),
-      get: (id: string) => request<Contract>(`/contracts/${id}`),
+      listByVendor: (vendorId: string) => request<VendorContractLine[]>(`/v1/vendors/${vendorId}/contracts`),
+      history: (contractId: string) => request<ContractHistory>(`/v1/contracts/${contractId}/history`),
+      get: (id: string) => request<Contract>(`/v1/contracts/${id}`),
       create: (vendorId: string, data: Partial<Contract>) =>
-        request<Contract>(`/vendors/${vendorId}/contracts`, {
+        request<Contract>(`/v1/vendors/${vendorId}/contracts`, {
           method: 'POST',
           body: JSON.stringify(data),
         }),
       update: (id: string, data: Partial<Contract>) =>
-        request<Contract>(`/contracts/${id}`, {
+        request<Contract>(`/v1/contracts/${id}`, {
           method: 'PATCH',
           body: JSON.stringify(data),
         }),
@@ -432,7 +442,25 @@ export function useApi() {
       listUnmanaged: () => request<CardTransaction[]>('/transactions/unmanaged'),
     },
     documents: {
-      listByVendor: (vendorId: string) => request<Document[]>(`/vendors/${vendorId}/documents`),
+      listByVendor: async (vendorId: string): Promise<DocumentRecord[]> => {
+        const documents: DocumentRecord[] = [];
+        let page = 1;
+        let total = 0;
+        let hasMore = true;
+        while (hasMore) {
+          const params = new URLSearchParams({
+            vendor_id: vendorId,
+            page: String(page),
+            page_size: '100',
+          });
+          const result = await request<DocumentListResponse>(`/v1/documents?${params}`);
+          documents.push(...result.documents);
+          total = result.total;
+          hasMore = result.documents.length > 0 && documents.length < total;
+          page += 1;
+        }
+        return documents;
+      },
       upload: (file: File, documentType: string, vendorId?: string) => {
         const formData = new FormData();
         formData.append('file', file);

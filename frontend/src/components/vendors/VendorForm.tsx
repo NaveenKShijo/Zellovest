@@ -81,10 +81,6 @@ export function VendorForm({ initialData, isEditing, onSubmit, onCancel, isSubmi
     if (submitData.paymentTerms !== 'custom') {
       delete submitData.customPaymentTerms;
     }
-    if (!submitData.primaryContact?.name && !submitData.primaryContact?.email) {
-      delete submitData.primaryContact;
-    }
-
     await onSubmit(submitData);
   };
 

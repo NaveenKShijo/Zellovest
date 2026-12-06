@@ -1,288 +1,104 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
-import { useParams } from 'next/navigation';
+import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { Vendor, Contract, Invoice, CardTransaction, Document } from '@/types';
+import { Vendor, Contract, Document, DocumentType, VendorContractLine } from '@/types';
 import { useApi } from '@/lib/api';
 import { VendorHeader } from '@/components/vendors/VendorHeader';
 import { TabNavigation, createVendorTabs, TabConfig } from '@/components/vendors/TabNavigation';
 import { ContractTable } from '@/components/vendors/ContractTable';
-import { InvoiceTable } from '@/components/vendors/InvoiceTable';
 import { TransactionTable } from '@/components/vendors/TransactionTable';
 import { DocumentList } from '@/components/vendors/DocumentList';
+import { toVendorDocument } from '@/lib/vendorDocuments';
 
-const MOCK_VENDORS: Vendor[] = [
-  {
-    id: 'ven_001',
-    canonicalName: 'Salesforce',
-    domain: 'salesforce.com',
-    primaryContact: { name: 'Sarah Mitchell', email: 'sarah.mitchell@salesforce.com', phone: '+1 (415) 901-7000' },
-    paymentTerms: 'net_45',
-    categories: ['CRM & Sales'],
-    annualSpend: 168000,
-    currency: 'USD',
-    status: 'variance_flagged',
-    contractCount: 3,
-    invoiceCount: 12,
-    transactionCount: 45,
-    createdAt: '2024-01-15T10:00:00Z',
-    updatedAt: '2025-08-20T14:30:00Z',
-  },
-  {
-    id: 'ven_002',
-    canonicalName: 'Figma',
-    domain: 'figma.com',
-    primaryContact: { name: 'Alex Chen', email: 'alex.chen@figma.com' },
-    paymentTerms: 'net_30',
-    categories: ['Design & Prototyping'],
-    annualSpend: 45000,
-    currency: 'USD',
-    status: 'compliant',
-    contractCount: 1,
-    invoiceCount: 4,
-    transactionCount: 8,
-    createdAt: '2024-03-22T09:15:00Z',
-    updatedAt: '2025-07-10T11:20:00Z',
-  },
-  {
-    id: 'ven_003',
-    canonicalName: 'Datadog',
-    domain: 'datadoghq.com',
-    primaryContact: { name: 'Maria Rodriguez', email: 'maria.rodriguez@datadoghq.com' },
-    paymentTerms: 'net_60',
-    categories: ['Cloud Infrastructure'],
-    annualSpend: 92400,
-    currency: 'USD',
-    status: 'variance_flagged',
-    contractCount: 2,
-    invoiceCount: 8,
-    transactionCount: 23,
-    createdAt: '2024-02-10T14:00:00Z',
-    updatedAt: '2025-09-01T16:45:00Z',
-  },
-];
+function toContract(row: VendorContractLine): Contract {
+  const units: Record<string, Contract['unitOfMeasurement']> = {
+    user: 'per_user', seat: 'per_seat', month: 'per_month', year: 'per_year',
+    usage: 'usage_based', flat: 'flat',
+  };
+  return {
+    id: row.id,
+    contractId: row.contract_id,
+    vendorId: row.vendor_id,
+    product: row.product,
+    unitPrice: Number(row.unit_price),
+    currency: row.currency,
+    unitOfMeasurement: units[(row.uom || '').toLowerCase()] || 'flat',
+    quantity: row.quantity === null ? undefined : Number(row.quantity),
+    effectiveFrom: row.effective_from,
+    effectiveTo: row.effective_to || undefined,
+    version: row.version,
+    amendmentOfId: row.amendment_of_id || undefined,
+    status: row.status === 'active' ? 'active' : 'expired',
+    paymentTerms: row.payment_terms || undefined,
+    priceEscalation: row.price_escalation === null ? undefined : Number(row.price_escalation),
+    renewalDate: row.renewal_date || undefined,
+    autoRenewal: row.auto_renewal ?? undefined,
+    noticePeriodDays: row.notice_period_days ?? undefined,
+    pdfUrl: row.source_upload_id ? `/documents/${row.source_upload_id}` : undefined,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
 
-const MOCK_CONTRACTS: Contract[] = [
-  {
-    id: 'ctr_001',
-    vendorId: 'ven_001',
-    product: 'Salesforce Enterprise Edition',
-    unitPrice: 150,
-    currency: 'USD',
-    unitOfMeasurement: 'per_user',
-    quantity: 140,
-    effectiveFrom: '2024-01-01',
-    effectiveTo: '2026-12-31',
-    version: 2,
-    amendmentOfId: 'ctr_001_v1',
-    status: 'active',
-    paymentTerms: 'Net 45',
-    priceEscalation: 5,
-    renewalDate: '2026-12-31',
-    autoRenewal: true,
-    noticePeriodDays: 60,
-    pdfUrl: '#',
-    createdAt: '2024-01-15T10:00:00Z',
-    updatedAt: '2025-01-15T10:00:00Z',
-  },
-  {
-    id: 'ctr_001_v1',
-    vendorId: 'ven_001',
-    product: 'Salesforce Enterprise Edition',
-    unitPrice: 140,
-    currency: 'USD',
-    unitOfMeasurement: 'per_user',
-    quantity: 120,
-    effectiveFrom: '2023-01-01',
-    effectiveTo: '2023-12-31',
-    version: 1,
-    status: 'superseded',
-    pdfUrl: '#',
-    createdAt: '2023-01-15T10:00:00Z',
-    updatedAt: '2023-01-15T10:00:00Z',
-  },
-  {
-    id: 'ctr_002',
-    vendorId: 'ven_001',
-    product: 'Salesforce Marketing Cloud',
-    unitPrice: 2500,
-    currency: 'USD',
-    unitOfMeasurement: 'per_month',
-    quantity: 1,
-    effectiveFrom: '2024-06-01',
-    effectiveTo: '2026-05-31',
-    version: 1,
-    status: 'active',
-    pdfUrl: '#',
-    createdAt: '2024-06-01T10:00:00Z',
-    updatedAt: '2024-06-01T10:00:00Z',
-  },
-];
-
-const MOCK_INVOICES: Invoice[] = [
-  {
-    id: 'inv_001',
-    vendorId: 'ven_001',
-    contractId: 'ctr_001',
-    invoiceNumber: 'INV-2025-045',
-    amount: 21000,
-    currency: 'USD',
-    status: 'flagged',
-    variance: 16.7,
-    varianceReason: 'Unit price $175 vs contracted $150',
-    invoiceDate: '2025-08-15',
-    dueDate: '2025-09-29',
-    pdfUrl: '#',
-    createdAt: '2025-08-15T10:00:00Z',
-    updatedAt: '2025-08-15T10:00:00Z',
-  },
-  {
-    id: 'inv_002',
-    vendorId: 'ven_001',
-    contractId: 'ctr_001',
-    invoiceNumber: 'INV-2025-042',
-    amount: 18000,
-    currency: 'USD',
-    status: 'paid',
-    variance: 0,
-    invoiceDate: '2025-07-15',
-    dueDate: '2025-08-29',
-    paidDate: '2025-08-20',
-    pdfUrl: '#',
-    createdAt: '2025-07-15T10:00:00Z',
-    updatedAt: '2025-08-20T10:00:00Z',
-  },
-  {
-    id: 'inv_003',
-    vendorId: 'ven_001',
-    contractId: 'ctr_002',
-    invoiceNumber: 'INV-2025-038',
-    amount: 2500,
-    currency: 'USD',
-    status: 'approved',
-    variance: 0,
-    invoiceDate: '2025-08-01',
-    dueDate: '2025-09-15',
-    pdfUrl: '#',
-    createdAt: '2025-08-01T10:00:00Z',
-    updatedAt: '2025-08-01T10:00:00Z',
-  },
-];
-
-const MOCK_TRANSACTIONS: CardTransaction[] = [
-  {
-    id: 'txn_001',
-    vendorId: 'ven_001',
-    merchantName: 'SALESFORCE.COM',
-    amount: 21000,
-    currency: 'USD',
-    transactionDate: '2025-08-20',
-    cardLast4: '4242',
-    employeeName: 'John Smith',
-    department: 'Sales',
-    category: 'saas_subscription',
-    isRecurring: true,
-    recurrenceInterval: 30,
-    confidenceScore: 0.98,
-    matchedVendorId: 'ven_001',
-    createdAt: '2025-08-20T10:00:00Z',
-  },
-  {
-    id: 'txn_002',
-    vendorId: 'ven_001',
-    merchantName: 'SALESFORCE.COM',
-    amount: 21000,
-    currency: 'USD',
-    transactionDate: '2025-07-20',
-    cardLast4: '4242',
-    employeeName: 'John Smith',
-    department: 'Sales',
-    category: 'saas_subscription',
-    isRecurring: true,
-    recurrenceInterval: 30,
-    confidenceScore: 0.98,
-    matchedVendorId: 'ven_001',
-    createdAt: '2025-07-20T10:00:00Z',
-  },
-];
-
-const MOCK_DOCUMENTS: Document[] = [
-  {
-    id: 'doc_001',
-    vendorId: 'ven_001',
-    documentType: 'contract',
-    fileName: 'Salesforce_MSA_2024.pdf',
-    fileSize: 2457600,
-    mimeType: 'application/pdf',
-    pageCount: 24,
-    extractionStatus: 'completed',
-    extractionConfidence: 0.94,
-    storageUrl: '#',
-    uploadedBy: 'Sarah Chen',
-    uploadedAt: '2025-01-15T10:30:00Z',
-  },
-  {
-    id: 'doc_002',
-    vendorId: 'ven_001',
-    documentType: 'amendment',
-    fileName: 'Salesforce_Amendment_1.pdf',
-    fileSize: 512000,
-    mimeType: 'application/pdf',
-    pageCount: 6,
-    extractionStatus: 'completed',
-    extractionConfidence: 0.91,
-    storageUrl: '#',
-    uploadedBy: 'Sarah Chen',
-    uploadedAt: '2025-01-15T11:00:00Z',
-  },
-  {
-    id: 'doc_003',
-    vendorId: 'ven_001',
-    documentType: 'invoice',
-    fileName: 'INV-2025-045.pdf',
-    fileSize: 384000,
-    mimeType: 'application/pdf',
-    pageCount: 2,
-    extractionStatus: 'completed',
-    extractionConfidence: 0.97,
-    storageUrl: '#',
-    uploadedBy: 'AP Team',
-    uploadedAt: '2025-08-15T14:00:00Z',
-  },
+const DOCUMENT_FILTERS: Array<{ value: 'all' | DocumentType; label: string }> = [
+  { value: 'all', label: 'All files' },
+  { value: 'contract', label: 'Contracts' },
+  { value: 'invoice', label: 'Invoices' },
+  { value: 'purchase_order', label: 'Purchase orders' },
+  { value: 'amendment', label: 'Amendments' },
+  { value: 'vendor_policy', label: 'Policies' },
+  { value: 'other', label: 'Other' },
 ];
 
 export default function VendorDetailPage() {
   const params = useParams();
   const vendorId = params.id as string;
   const api = useApi();
+  const router = useRouter();
 
-  const [vendor, setVendor] = useState<Vendor | null>(() => MOCK_VENDORS.find((v) => v.id === vendorId) || null);
-  const [contracts] = useState<Contract[]>(() => MOCK_CONTRACTS.filter((c) => c.vendorId === vendorId));
-  const [invoices] = useState<Invoice[]>(() => MOCK_INVOICES.filter((i) => i.vendorId === vendorId));
-  const [transactions] = useState<CardTransaction[]>(() => MOCK_TRANSACTIONS.filter((t) => t.vendorId === vendorId));
-  const [documents] = useState<Document[]>(() => MOCK_DOCUMENTS.filter((d) => d.vendorId === vendorId));
-  const [isLoading, setIsLoading] = useState(!vendor);
+  const [vendor, setVendor] = useState<Vendor | null>(null);
+  const [contracts, setContracts] = useState<Contract[]>([]);
+  const [contractsLoading, setContractsLoading] = useState(true);
+  const [documents, setDocuments] = useState<Document[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [documentsLoading, setDocumentsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [documentFilter, setDocumentFilter] = useState<'all' | DocumentType>('all');
   const [activeTab, setActiveTab] = useState<'overview' | 'contracts' | 'invoices' | 'transactions' | 'documents'>('overview');
 
   useEffect(() => {
     let active = true;
-    api.vendors
-      .get(vendorId)
-      .then((data) => {
-        if (!active) return;
-        setVendor(data);
-      })
+    setError(null);
+    setIsLoading(true);
+    api.vendors.get(vendorId)
+      .then((data) => { if (active) setVendor(data); })
       .catch((err) => {
-        console.warn('Could not fetch vendor by id:', err);
+        if (!active) return;
+        setError(err instanceof Error ? err.message : 'Could not load vendor.');
       })
-      .finally(() => {
-        if (active) setIsLoading(false);
-      });
+      .finally(() => { if (active) setIsLoading(false); });
 
-    return () => {
-      active = false;
-    };
+    setDocumentsLoading(true);
+    api.documents.listByVendor(vendorId)
+      .then((rows) => { if (active) setDocuments(rows.map(toVendorDocument)); })
+      .catch((err) => {
+        if (!active) return;
+        setError(err instanceof Error ? err.message : 'Could not load vendor documents.');
+      })
+      .finally(() => { if (active) setDocumentsLoading(false); });
+
+    setContractsLoading(true);
+    api.contracts.listByVendor(vendorId)
+      .then((rows) => { if (active) setContracts(rows.map(toContract)); })
+      .catch((err) => {
+        if (!active) return;
+        setError(err instanceof Error ? err.message : 'Could not load vendor contracts.');
+      })
+      .finally(() => { if (active) setContractsLoading(false); });
+
+    return () => { active = false; };
   }, [vendorId, api]);
 
   if (isLoading) {
@@ -297,6 +113,7 @@ export default function VendorDetailPage() {
   if (!vendor) {
     return (
       <div style={{ textAlign: 'center', padding: '48px 24px', color: 'var(--text-muted)' }}>
+        {error && <p role="alert" style={{ color: 'var(--color-danger)', marginBottom: 12 }}>{error}</p>}
         <div style={{ fontSize: '48px', marginBottom: '16px' }}>🔍</div>
         <h2 style={{ fontSize: '20px', fontWeight: 700, color: 'var(--text-primary)', marginBottom: '8px' }}>Vendor not found</h2>
         <p style={{ fontSize: '13px' }}>The vendor you&apos;re looking for doesn&apos;t exist or has been removed.</p>
@@ -307,12 +124,20 @@ export default function VendorDetailPage() {
     );
   }
 
+  const invoiceDocuments = documents.filter((document) => document.documentType === 'invoice');
+  const contractDocuments = documents.filter((document) =>
+    document.documentType === 'contract' || document.documentType === 'amendment'
+  );
+  const onViewDocument = (doc: Document) => router.push(`/documents/${doc.id}`);
+
   const tabs = createVendorTabs(vendorId, {
-    contracts: contracts.length,
-    invoices: invoices.length,
-    transactions: transactions.length,
+    contracts: new Set(contracts.map((contract) => contract.contractId)).size,
+    invoices: invoiceDocuments.length,
     documents: documents.length,
   });
+  const visibleDocuments = documentFilter === 'all'
+    ? documents
+    : documents.filter((document) => document.documentType === documentFilter);
 
   const renderTabContent = () => {
     switch (activeTab) {
@@ -327,15 +152,15 @@ export default function VendorDetailPage() {
                 </div>
               </div>
               <div style={{ backgroundColor: 'var(--bg-surface)', borderRadius: 'var(--radius-lg)', border: '1px solid var(--border-subtle)', padding: '20px' }}>
-                <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '8px' }}>Pending Invoices</div>
+                <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '8px' }}>Invoice Files</div>
                 <div style={{ fontSize: '24px', fontWeight: 800, color: 'var(--color-warning)' }}>
-                  ${invoices.filter(i => i.status === 'pending' || i.status === 'approved').reduce((sum, i) => sum + i.amount, 0).toLocaleString()}
+                  {invoiceDocuments.length} invoice file{invoiceDocuments.length === 1 ? '' : 's'}
                 </div>
               </div>
               <div style={{ backgroundColor: 'var(--bg-surface)', borderRadius: 'var(--radius-lg)', border: '1px solid var(--border-subtle)', padding: '20px' }}>
-                <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '8px' }}>YTD Card Spend</div>
+                <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: '8px' }}>Annual Spend</div>
                 <div style={{ fontSize: '24px', fontWeight: 800, color: 'var(--text-primary)' }}>
-                  ${transactions.reduce((sum, t) => sum + t.amount, 0).toLocaleString()}
+                  {vendor.annualSpend.toLocaleString()} {vendor.currency}
                 </div>
               </div>
               <div style={{ backgroundColor: 'var(--bg-surface)', borderRadius: 'var(--radius-lg)', border: '1px solid var(--border-subtle)', padding: '20px' }}>
@@ -357,21 +182,72 @@ export default function VendorDetailPage() {
           </div>
         );
       case 'contracts':
-        return <ContractTable contracts={contracts} isLoading={false} />;
+        if (contractsLoading) return <ContractTable contracts={[]} isLoading />;
+        return contracts.length > 0 ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+            <ContractTable contracts={contracts} isLoading={false} />
+            {contractDocuments.length > 0 && (
+              <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <h2 style={{ margin: 0, fontSize: 18, color: 'var(--text-primary)' }}>Source contract files</h2>
+                <DocumentList documents={contractDocuments} onView={onViewDocument} />
+              </section>
+            )}
+          </div>
+        ) : contractDocuments.length > 0 ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <h2 style={{ margin: 0, fontSize: 18, color: 'var(--text-primary)' }}>Contract files</h2>
+            <DocumentList documents={contractDocuments} onView={onViewDocument} />
+          </div>
+        ) : <ContractTable contracts={contracts} isLoading={false} />;
       case 'invoices':
-        return <InvoiceTable invoices={invoices} isLoading={false} />;
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <h2 style={{ margin: 0, fontSize: 18, color: 'var(--text-primary)' }}>Invoice files ({invoiceDocuments.length})</h2>
+            <DocumentList documents={invoiceDocuments} isLoading={documentsLoading} onView={onViewDocument} />
+          </div>
+        );
       case 'transactions':
-        return <TransactionTable transactions={transactions} isLoading={false} />;
+        return <TransactionTable transactions={[]} isLoading={false} />;
       case 'documents':
-        return <DocumentList documents={documents} isLoading={false} />;
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div role="tablist" aria-label="Filter documents by type" style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              {DOCUMENT_FILTERS.map((filter) => {
+                const selected = documentFilter === filter.value;
+                const count = filter.value === 'all'
+                  ? documents.length
+                  : documents.filter((document) => document.documentType === filter.value).length;
+                return (
+                  <button
+                    key={filter.value}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    onClick={() => setDocumentFilter(filter.value)}
+                    style={{
+                      padding: '8px 12px', borderRadius: 'var(--radius-full)',
+                      border: `1px solid ${selected ? 'var(--color-brand)' : 'var(--border-subtle)'}`,
+                      background: selected ? 'var(--color-brand-subtle)' : 'var(--bg-surface)',
+                      color: selected ? 'var(--color-brand)' : 'var(--text-secondary)',
+                      fontSize: 12, fontWeight: 600, cursor: 'pointer',
+                    }}
+                  >{filter.label} ({count})</button>
+                );
+              })}
+            </div>
+            {error && <p role="alert" style={{ color: 'var(--color-danger)' }}>{error}</p>}
+            <DocumentList documents={visibleDocuments} isLoading={documentsLoading} onView={onViewDocument} />
+          </div>
+        );
     }
   };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+      {error && <p role="alert" style={{ color: 'var(--color-danger)' }}>{error}</p>}
       <VendorHeader
         vendor={vendor}
-        onEdit={() => {}}
+        onEdit={() => router.push(`/vendors/${vendorId}/edit`)}
         onUploadDocument={() => setActiveTab('documents')}
       />
 
