@@ -28,14 +28,19 @@ export function ExceptionDrawer({
     footer?: ReactNode;
 }) {
     const panelRef = useRef<HTMLDivElement>(null);
+    const onCloseRef = useRef(onClose);
     const titleId = useId();
+
+    useEffect(() => {
+        onCloseRef.current = onClose;
+    }, [onClose]);
 
     useEffect(() => {
         if (!open) return;
         const handleKeyDown = (event: KeyboardEvent) => {
             if (event.key === 'Escape') {
                 event.stopPropagation();
-                onClose();
+                onCloseRef.current();
             }
         };
         document.addEventListener('keydown', handleKeyDown);
@@ -47,7 +52,7 @@ export function ExceptionDrawer({
             document.removeEventListener('keydown', handleKeyDown);
             document.body.style.overflow = previousOverflow;
         };
-    }, [open, onClose]);
+    }, [open]);
 
     if (!open) return null;
 

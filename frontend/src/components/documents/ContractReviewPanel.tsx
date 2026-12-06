@@ -277,15 +277,29 @@ export function ContractReviewPanel({
         initializeForm(review, document.vendor_name, document.structured_data, document.document_type)
     );
     const isCommercial = document.document_type === 'contract' || document.document_type === 'amendment';
+    const normalizedVendorName = form.vendor_name.trim().toLowerCase();
     const [candidateResult, setCandidateResult] = useState<{
         documentId: string;
+        vendorName: string;
         candidates: ContractCandidate[];
         error: string | null;
         loading: boolean;
-    }>(() => ({ documentId: document.id, candidates: [], error: null, loading: isCommercial }));
-    const candidateState = candidateResult.documentId === document.id
+    }>(() => ({
+        documentId: document.id,
+        vendorName: normalizedVendorName,
+        candidates: [],
+        error: null,
+        loading: isCommercial && Boolean(normalizedVendorName),
+    }));
+    const candidateState = candidateResult.documentId === document.id && candidateResult.vendorName === normalizedVendorName
         ? candidateResult
-        : { documentId: document.id, candidates: [], error: null, loading: isCommercial };
+        : {
+            documentId: document.id,
+            vendorName: normalizedVendorName,
+            candidates: [],
+            error: null,
+            loading: isCommercial && Boolean(normalizedVendorName),
+        };
     const { candidates, error: candidateError, loading: candidateLoading } = candidateState;
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [drawerDismissed, setDrawerDismissed] = useState(false);
@@ -308,38 +322,66 @@ export function ContractReviewPanel({
     };
 
     const parentSelectionRequired = review?.parent_contract_required === true;
+    const vendorCandidates = normalizedVendorName
+        ? candidates.filter((candidate) => candidate.vendor_name.trim().toLowerCase() === normalizedVendorName)
+        : [];
     const matchingCandidates = form.change_type === 'original' || form.parent_contract_id
         ? []
-        : candidates.filter((candidate) =>
+        : vendorCandidates.filter((candidate) =>
             candidate.contract_number.trim().toLowerCase() === form.contract_number.trim().toLowerCase()
-            && candidate.vendor_name.trim().toLowerCase() === form.vendor_name.trim().toLowerCase()
         );
-    const parentContractId = form.parent_contract_id || (matchingCandidates.length === 1
+    const currentParent = vendorCandidates.find((candidate) => candidate.contract_id === form.parent_contract_id);
+    const parentContractId = currentParent?.contract_id || (matchingCandidates.length === 1
         ? matchingCandidates[0].contract_id
         : '');
-    const selectedCandidate = candidates.find((candidate) => candidate.contract_id === parentContractId);
+    const selectedCandidate = vendorCandidates.find((candidate) => candidate.contract_id === parentContractId);
 
     useEffect(() => {
         if (!isCommercial) return;
         let active = true;
-        readContractCandidates(
-            documentCacheScopeId,
-            document.id,
-            () => api.documents.contractCandidates(document.id)
-        )
-            .then((response) => {
-                if (active) setCandidateResult({ documentId: document.id, candidates: response.candidates, error: null, loading: false });
-            })
-            .catch((caught) => {
-                if (active) setCandidateResult({
-                    documentId: document.id,
-                    candidates: [],
-                    error: caught instanceof Error ? caught.message : 'Unable to load parent contracts.',
-                    loading: false,
-                });
+        const vendorName = form.vendor_name.trim();
+        if (!vendorName) {
+            return () => { active = false; };
+        }
+
+        const timeout = window.setTimeout(() => {
+            setCandidateResult({
+                documentId: document.id,
+                vendorName: normalizedVendorName,
+                candidates: [],
+                error: null,
+                loading: true,
             });
-        return () => { active = false; };
-    }, [api, document.id, documentCacheScopeId, isCommercial]);
+            readContractCandidates(
+                documentCacheScopeId,
+                document.id,
+                normalizedVendorName,
+                () => api.documents.contractCandidates(document.id, vendorName)
+            )
+                .then((response) => {
+                    if (active) setCandidateResult({
+                        documentId: document.id,
+                        vendorName: normalizedVendorName,
+                        candidates: response.candidates,
+                        error: null,
+                        loading: false,
+                    });
+                })
+                .catch((caught) => {
+                    if (active) setCandidateResult({
+                        documentId: document.id,
+                        vendorName: normalizedVendorName,
+                        candidates: [],
+                        error: caught instanceof Error ? caught.message : 'Unable to load parent contracts.',
+                        loading: false,
+                    });
+                });
+        }, 250);
+        return () => {
+            active = false;
+            window.clearTimeout(timeout);
+        };
+    }, [api, document.id, documentCacheScopeId, form.vendor_name, isCommercial, normalizedVendorName]);
     if (!isCommercial) return null;
 
     if (review?.status === 'committed' || committed) {
@@ -390,7 +432,15 @@ export function ContractReviewPanel({
     }
 
     const updateForm = (field: keyof Pick<ReviewForm, 'contract_number' | 'vendor_name' | 'title' | 'start_date' | 'end_date' | 'renewal_date' | 'notice_period_days' | 'auto_renew' | 'termination_clause' | 'reviewer_notes'>, value: string | boolean) => {
-        setForm((current) => ({ ...current, [field]: value }));
+        setForm((current) => field === 'vendor_name'
+            ? {
+                ...current,
+                vendor_name: String(value),
+                parent_contract_id: '',
+                removed_contract_line_ids: [],
+                terms: current.terms.map((term) => ({ ...term, contract_line_id: '' })),
+            }
+            : { ...current, [field]: value });
     };
 
     const updateTerm = (index: number, field: keyof TermForm, value: string) => {
@@ -560,7 +610,7 @@ export function ContractReviewPanel({
                                     value={parentContractId}
                                     required={parentSelectionRequired}
                                     onChange={(event) => {
-                                        const candidate = candidates.find((item) => item.contract_id === event.target.value);
+                                        const candidate = vendorCandidates.find((item) => item.contract_id === event.target.value);
                                         setForm((current) => ({
                                             ...current,
                                             parent_contract_id: event.target.value,
@@ -572,14 +622,27 @@ export function ContractReviewPanel({
                                     }}
                                     style={inputStyle}
                                 >
-                                    <option value="">{candidateLoading ? 'Loading contracts…' : 'Select parent contract'}</option>
-                                    {candidates.map((candidate) => (
+                                    <option value="">
+                                        {candidateLoading
+                                            ? 'Loading contracts…'
+                                            : candidateError
+                                                ? 'Unable to load contracts'
+                                                : !normalizedVendorName
+                                                    ? 'Enter a vendor to see contracts'
+                                                    : vendorCandidates.length === 0
+                                                        ? 'No contracts found for this vendor'
+                                                        : 'Select parent contract'}
+                                    </option>
+                                    {vendorCandidates.map((candidate) => (
                                         <option key={candidate.contract_id} value={candidate.contract_id}>
-                                            {candidate.contract_number} · {candidate.vendor_name}{candidate.latest_version_no ? ` · v${candidate.latest_version_no}` : ''}
+                                            {candidate.contract_number}{candidate.latest_version_no ? ` · v${candidate.latest_version_no}` : ''}
                                         </option>
                                     ))}
                                 </select>
                                 {candidateError && <span role="alert" style={{ color: 'var(--color-danger)', fontSize: 11 }}>{candidateError}</span>}
+                                {!candidateLoading && !candidateError && normalizedVendorName && vendorCandidates.length === 0 && (
+                                    <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>No parent contracts are available for {form.vendor_name.trim()}.</span>
+                                )}
                             </label>
                         )}
                         <Field label="Title" value={form.title} onChange={(value) => updateForm('title', value)} />

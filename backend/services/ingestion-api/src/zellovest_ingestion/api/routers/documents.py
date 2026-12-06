@@ -2189,10 +2189,11 @@ async def get_document_content(
 async def get_contract_candidates(
     document_id: uuid.UUID,
     query: str | None = Query(default=None, max_length=256),
+    vendor_name: str | None = Query(default=None, max_length=256),
     user: Any = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> ContractCandidatesResponse:
-    """List tenant-scoped contracts a reviewer can select as an amendment parent."""
+    """List tenant-scoped contracts, optionally limited to one vendor."""
     del user
     upload = await _load_lease(document_id, session)
     document = (
@@ -2209,12 +2210,18 @@ async def get_contract_candidates(
             detail="Parent-contract selection is available for contract documents.",
         )
 
+    contracts_query = (
+        select(ContractRow)
+        .join(Vendor, Vendor.id == ContractRow.vendor_id)
+        .where(ContractRow.tenant_id == upload.tenant_id)
+    )
+    if vendor_name and vendor_name.strip():
+        contracts_query = contracts_query.where(
+            func.lower(func.trim(Vendor.name)) == vendor_name.strip().lower()
+        )
     contracts = (
         await session.scalars(
-            select(ContractRow)
-            .where(ContractRow.tenant_id == upload.tenant_id)
-            .order_by(ContractRow.contract_number)
-            .limit(100)
+            contracts_query.order_by(ContractRow.contract_number).limit(100)
         )
     ).all()
     document_vendor = (
@@ -2224,9 +2231,9 @@ async def get_contract_candidates(
     candidates: list[ContractCandidate] = []
     for contract in contracts:
         vendor = await session.get(Vendor, contract.vendor_id)
-        vendor_name = vendor.name if vendor else "Unknown vendor"
+        candidate_vendor_name = vendor.name if vendor else "Unknown vendor"
         searchable = " ".join(
-            (contract.contract_number, contract.title or "", vendor_name)
+            (contract.contract_number, contract.title or "", candidate_vendor_name)
         ).casefold()
         if normalized_query and normalized_query not in normalize_contract_number(searchable):
             continue
@@ -2260,7 +2267,7 @@ async def get_contract_candidates(
                 contract_id=contract.id,
                 contract_number=contract.contract_number,
                 title=version.title if version and version.title else contract.title,
-                vendor_name=vendor_name,
+                vendor_name=candidate_vendor_name,
                 latest_version_no=version.version_no if version else None,
                 terms=[
                     ContractCandidateTerm(

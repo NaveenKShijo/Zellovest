@@ -214,9 +214,10 @@ export function readDocumentDetail(
 export function readContractCandidates(
   scopeId: string,
   documentId: string,
+  vendorName: string,
   load: () => Promise<ContractCandidatesResponse>
 ): Promise<ContractCandidatesResponse> {
-  const key = cacheKey(scopeId, documentId);
+  const key = cacheKey(scopeId, `${documentId}:contracts:${vendorName.trim().toLowerCase()}`);
   const now = Date.now();
   const existing = contractCandidatesCache.get(key);
   if (existing?.value && now - existing.timestamp < STALE_TIME_MS) {

@@ -488,8 +488,10 @@ export function useApi() {
           method: 'POST',
           body: JSON.stringify(data),
         }),
-      contractCandidates: (id: string) =>
-        request<ContractCandidatesResponse>(`/v1/documents/${id}/contract-candidates`),
+      contractCandidates: (id: string, vendorName?: string) =>
+        request<ContractCandidatesResponse>(
+          `/v1/documents/${id}/contract-candidates${vendorName ? `?vendor_name=${encodeURIComponent(vendorName)}` : ''}`
+        ),
       commitInvoiceReview: (id: string, data: InvoiceReviewCommitRequest) =>
         request<InvoiceReviewCommitResponse>(`/v1/documents/${id}/review/commit-invoice`, {
           method: 'POST',
