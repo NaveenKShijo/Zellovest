@@ -34,6 +34,7 @@ from zellovest_shared.logging_conf import get_logger
 from zellovest_shared.workers.gcs_client import GcsStorageReader
 from zellovest_workers.celery_app import QUEUE_DOCUMENTS, celery_app
 from zellovest_workers.tasks.document_lifecycle import get_active_upload
+from zellovest_workers.tasks.document_review import mark_review_needed
 
 logger = get_logger(__name__)
 
@@ -41,6 +42,14 @@ logger = get_logger(__name__)
 _EXTRACTABLE_TYPES = frozenset(
     {"invoice", "purchase_order", "contract", "amendment"}
 )
+
+# Minimum fields needed to identify and use a typed ledger record.
+_REQUIRED_FIELDS = {
+    "invoice": ("invoice_number", "invoice_date", "total_amount"),
+    "purchase_order": ("po_number", "order_date", "total_amount"),
+    "contract": ("contract_number", "start_date"),
+    "amendment": ("contract_number", "start_date"),
+}
 
 # Per-document-type JSON-schema prompts for Groq.
 
@@ -80,8 +89,8 @@ Rules:
 
 Filename: {filename}
 
-Extracted text (first 8000 chars):
-{text[:8000]}
+Extracted text:
+{text}
 """
 
 
@@ -118,8 +127,8 @@ Rules:
 
 Filename: {filename}
 
-Extracted text (first 8000 chars):
-{text[:8000]}
+Extracted text:
+{text}
 """
 
 
@@ -167,8 +176,8 @@ Rules:
 
 Filename: {filename}
 
-Extracted text (first 8000 chars):
-{text[:8000]}
+Extracted text:
+{text}
 """
 
 
@@ -266,28 +275,21 @@ def _parse_date(value: Any) -> datetime | None:
 
 
 def _download_full_text(gcs_key: str) -> str:
-    """Read the full extraction artifact from GCS (fallback for long docs)."""
+    """Read full text from the JSON extraction artifact, never the source PDF."""
     try:
         from zellovest_shared.config import get_settings
 
-        settings = get_settings()
-        bucket = settings.gcs_raw_bucket
-    except Exception:
-        bucket = ""
-    if not bucket or not gcs_key:
-        return ""
-    try:
+        bucket = get_settings().gcs_raw_bucket
+        if not bucket or not gcs_key:
+            raise StructuredExtractError("extraction artifact location is missing")
         data = GcsStorageReader().download_bytes(bucket=bucket, key=gcs_key)
-        if data is None:
-            return ""
-        return data.decode("utf-8", errors="replace")
+        payload = json.loads(data)
+        text = payload["extraction"]["full_text"]
+        if not isinstance(text, str):
+            raise ValueError("full_text is not a string")
+        return text
     except Exception as exc:
-        logger.warning(
-            "structured_extract_gcs_read_failed",
-            gcs_key=gcs_key,
-            error_class=type(exc).__name__,
-        )
-        return ""
+        raise StructuredExtractError("could not read full extraction artifact") from exc
 
 
 @dataclass
@@ -318,6 +320,7 @@ def extract_structured(
     document_type: str,
     gcs_key: str = "",
     filename: str = "",
+    reextract_attempt: int = 0,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """LLM-based structured extraction for one promoted document.
@@ -338,20 +341,6 @@ def extract_structured(
     Returns:
         Dict with extracted fields, document_id, and status.
     """
-    if document_type not in _EXTRACTABLE_TYPES:
-        logger.info(
-            "structured_extract_skipped",
-            tenant_id=tenant_id,
-            document_id=document_id,
-            document_type=document_type,
-        )
-        return {
-            "tenant_id": tenant_id,
-            "document_id": document_id,
-            "status": "skipped",
-            "reason": f"non-extractable type: {document_type}",
-        }
-
     engine = get_sync_engine()
     with Session(engine) as session:
         try:
@@ -361,7 +350,7 @@ def extract_structured(
             return {"document_id": document_id, "status": "failed", "error": "bad id"}
 
         doc = session.get(DocumentRow, doc_key)
-        if doc is None:
+        if doc is None or doc.tenant_id != tenant_id:
             logger.warning("structured_extract_not_found", document_id=document_id)
             return {"document_id": document_id, "status": "failed", "error": "not found"}
 
@@ -388,17 +377,40 @@ def extract_structured(
                     "reason": "upload already marked failed",
                 }
 
-        # Read text: prefer artifact text_snippet, fall back to GCS artifact.
+        if document_type not in _EXTRACTABLE_TYPES:
+            reason = f"No structured extraction schema for document type {document_type}."
+            mark_review_needed(session, doc, reason)
+            session.commit()
+            return {
+                "tenant_id": tenant_id,
+                "document_id": document_id,
+                "status": "review_needed",
+                "error": reason,
+            }
+
+        # The artifact contains JSON; the source key points to the original PDF.
         from zellovest_shared.db.models import ExtractionArtifact
 
         artifact = session.execute(
             select(ExtractionArtifact).where(
-                ExtractionArtifact.upload_id == doc.upload_id
+                ExtractionArtifact.upload_id == doc.upload_id,
+                ExtractionArtifact.tenant_id == tenant_id,
             )
         ).scalar_one_or_none()
-        text = artifact.text_snippet if artifact is not None else ""
-        if not text and gcs_key:
-            text = _download_full_text(gcs_key)
+        try:
+            if artifact is None:
+                raise StructuredExtractError("extraction artifact is missing")
+            if artifact.artifact_gcs_key:
+                text = _download_full_text(artifact.artifact_gcs_key)
+            elif artifact.text_chars <= len(artifact.text_snippet or ""):
+                text = artifact.text_snippet or ""
+            else:
+                raise StructuredExtractError("full extraction text is unavailable")
+        except StructuredExtractError as exc:
+            mark_review_needed(session, doc, str(exc))
+            session.commit()
+            return {"tenant_id": tenant_id, "document_id": document_id,
+                    "status": "review_needed", "error": str(exc)}
 
         if not text:
             logger.warning(
@@ -428,7 +440,7 @@ def extract_structured(
                     "status": "skipped",
                     "reason": "document was deleted",
                 }
-            doc.status = "review_needed"
+            mark_review_needed(session, doc, "no extracted text available")
             session.commit()
             return {
                 "tenant_id": tenant_id,
@@ -441,6 +453,10 @@ def extract_structured(
         prompt_fn = _PROMPTS[document_type]
         try:
             data = _call_llm(prompt_fn(text, filename or doc.filename))
+            if not isinstance(data, dict) or not data or not any(
+                value not in (None, "", [], {}) for value in data.values()
+            ):
+                raise StructuredExtractError("LLM returned no structured fields")
         except StructuredExtractError as exc:
             logger.warning(
                 "structured_extract_llm_failed",
@@ -471,7 +487,7 @@ def extract_structured(
                     "status": "skipped",
                     "reason": "document was deleted",
                 }
-            doc.status = "review_needed"
+            mark_review_needed(session, doc, str(exc))
             session.commit()
             return {
                 "tenant_id": tenant_id,
@@ -479,6 +495,17 @@ def extract_structured(
                 "status": "review_needed",
                 "error": str(exc),
             }
+
+        missing = [
+            field for field in _REQUIRED_FIELDS[document_type]
+            if data.get(field) is None or data.get(field) == ""
+        ]
+        if missing:
+            reason = "Missing required structured fields: " + ", ".join(missing)
+            mark_review_needed(session, doc, reason, data=data)
+            session.commit()
+            return {"tenant_id": tenant_id, "document_id": document_id,
+                    "status": "review_needed", "error": reason}
 
         logger.info(
             "structured_extracted_raw",
@@ -511,6 +538,7 @@ def extract_structured(
             extracted_data=data,
             gcs_key=gcs_key or doc.gcs_key,
             filename=filename or doc.filename,
+            reextract_attempt=reextract_attempt,
         )
         return {
             "tenant_id": tenant_id,

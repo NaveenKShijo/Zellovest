@@ -356,13 +356,12 @@ def _load_inputs(upload_id: str) -> tuple[UploadRow | None, ExtractionArtifact |
                 select(ExtractionArtifact).where(ExtractionArtifact.upload_id == key)
             ).scalar_one_or_none()
         except Exception as exc:
-            # e.g. migration 0013 not applied yet; degrade to "skipped"
             logger.warning(
                 "document_classification_load_failed",
                 upload_id=upload_id,
                 error_class=type(exc).__name__,
             )
-            return None, None
+            raise
         return upload, artifact
 
 
@@ -373,7 +372,7 @@ def _apply_classification(
     provenance: dict[str, Any],
     fallback_filename: str,
 ) -> bool:
-    """Persist the Stage-2 decision (never fails the task).
+    """Persist the Stage-2 decision or raise so Celery can retry.
 
     Updates ``uploads`` (document_type/_confidence/classification_method)
     and appends the decision to the artifact row's ``classification`` JSON.
@@ -410,6 +409,8 @@ def _apply_classification(
                     ExtractionArtifact.upload_id == key
                 )
             ).scalar_one_or_none()
+            if artifact is None:
+                raise RuntimeError("extraction artifact missing during classification")
             if artifact is not None:
                 previous = dict(artifact.classification) if artifact.classification else {}
                 history = list(previous.get("history", []))
@@ -440,7 +441,7 @@ def _apply_classification(
             upload_id=upload_id,
             error_class=type(exc).__name__,
         )
-        return False
+        raise
 
 
 @celery_app.task(
@@ -510,12 +511,7 @@ def classify_upload(
             tenant_id=tenant_id,
             upload_id=upload_id,
         )
-        return {
-            "tenant_id": tenant_id,
-            "upload_id": upload_id,
-            "status": "skipped",
-            "error": "extraction artifact row missing",
-        }
+        raise RuntimeError("extraction artifact or classification text is missing")
 
     result = run_classification(
         artifact.text_snippet,

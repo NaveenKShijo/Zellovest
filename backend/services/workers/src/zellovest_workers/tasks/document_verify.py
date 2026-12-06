@@ -22,6 +22,7 @@ Stage 7 — Postgres Mapping & Upsert (deterministic code)
 from __future__ import annotations
 
 import json
+import math
 import re
 import uuid
 from dataclasses import dataclass
@@ -56,6 +57,7 @@ from zellovest_shared.db.session import get_sync_engine
 from zellovest_shared.logging_conf import get_logger
 from zellovest_workers.celery_app import QUEUE_DOCUMENTS, celery_app
 from zellovest_workers.tasks.document_lifecycle import get_active_upload
+from zellovest_workers.tasks.document_review import mark_review_needed
 
 logger = get_logger(__name__)
 
@@ -68,7 +70,7 @@ _JEV_MODEL = "typesafe/jev-1.14"
 _JEV_TIMEOUT_SECONDS = 30.0
 
 # Escalation threshold (Stage 5): if any field P(wrong) exceeds this,
-# re-extract with a stronger model.
+# re-extract before requiring human review.
 _ESCALATION_THRESHOLD = 0.7
 
 # Fields verified per document type (Stage 4).
@@ -234,18 +236,22 @@ def _call_jev_verify(
     except (ValueError, KeyError, TypeError) as exc:
         raise JevVerifyError(f"unexpected Jev response shape: {exc}") from exc
 
+    if not isinstance(answers, dict):
+        raise JevVerifyError("Jev answers must be an object")
     field_wrong_prob: dict[str, float] = {}
     max_prob = 0.0
 
     for field in _VERIFICATION_FIELDS.get(document_type, ()):
         answer = answers.get(f"verify_{field}")
-        if answer is None or answer.get("type") != "noul":
-            # Treat missing/invalid answer as uncertain (0.5).
-            field_wrong_prob[field] = 0.5
-            max_prob = max(max_prob, 0.5)
-            continue
-        prob = float(answer.get("noul", 0.5))
-        prob = round(min(max(prob, 0.0), 1.0), 4)
+        if not isinstance(answer, dict) or answer.get("type") != "noul":
+            raise JevVerifyError(f"Jev answer missing or invalid for {field}")
+        try:
+            prob = float(answer["noul"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise JevVerifyError(f"Jev probability invalid for {field}") from exc
+        if not math.isfinite(prob) or not 0 <= prob <= 1:
+            raise JevVerifyError(f"Jev probability out of range for {field}")
+        prob = round(prob, 4)
         field_wrong_prob[field] = prob
         max_prob = max(max_prob, prob)
 
@@ -1455,6 +1461,33 @@ def _link_document_vendor(
 # ---------------------------------------------------------------------------
 
 
+def _route_to_review(
+    tenant_id: str, document_id: uuid.UUID, reason: str,
+    extracted_data: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist a review outcome or raise if the outcome cannot be recorded."""
+    with Session(get_sync_engine()) as session:
+        doc = session.get(DocumentRow, document_id)
+        if doc is None or doc.tenant_id != tenant_id:
+            return {"tenant_id": tenant_id, "document_id": str(document_id),
+                    "status": "skipped", "reason": "document not found"}
+        if doc.upload_id is not None:
+            upload = get_active_upload(
+                session, tenant_id=tenant_id, upload_id=doc.upload_id, lock=True,
+            )
+            if upload is None:
+                return {"tenant_id": tenant_id, "document_id": str(document_id),
+                        "status": "skipped", "reason": "upload was deleted"}
+            doc = session.get(DocumentRow, document_id, populate_existing=True)
+            if doc is None:
+                return {"tenant_id": tenant_id, "document_id": str(document_id),
+                        "status": "skipped", "reason": "document was deleted"}
+        mark_review_needed(session, doc, reason, data=extracted_data)
+        session.commit()
+    return {"tenant_id": tenant_id, "document_id": str(document_id),
+            "status": "review_needed", "reason": reason}
+
+
 @celery_app.task(
     name="zellovest.workers.tasks.document_verify.verify_and_upsert",
     queue=QUEUE_DOCUMENTS,
@@ -1550,20 +1583,13 @@ def verify_and_upsert(
     # ------------------------------------------------------------------
     try:
         verification = _call_jev_verify(document_type, extracted_data)
-    except JevVerifyError as exc:
+    except Exception as exc:
         logger.warning(
-            "verify_jev_failed",
-            tenant_id=tenant_id,
-            document_id=document_id,
-            error_class="JevVerifyError",
-            error=str(exc),
+            "verify_jev_failed", tenant_id=tenant_id, document_id=document_id,
+            error_class=type(exc).__name__, error=str(exc),
         )
-        # Cannot verify → accept extraction (degrade gracefully).
-        verification = VerificationResult(
-            field_wrong_prob={},
-            any_wrong=False,
-            max_wrong_prob=0.0,
-            raw_response=str(exc),
+        return _route_to_review(
+            tenant_id, doc_key, f"Verification failed: {exc}", extracted_data,
         )
 
     logger.info(
@@ -1632,55 +1658,33 @@ def verify_and_upsert(
             max_wrong_prob=verification.max_wrong_prob,
             attempt=reextract_attempt + 1,
         )
-        # Re-extract with stronger model via Stage 3b, then re-verify.
+        # Re-extract via Stage 3b, then re-verify.
         from zellovest_workers.tasks.document_structured_extract import (
             extract_structured,
         )
 
-        # Fetch fresh text for re-extraction.
-        engine = get_sync_engine()
-        with Session(engine) as session:
-            doc = session.get(DocumentRow, doc_key)
-            text = ""
-            if doc is not None:
-                if doc.upload_id is not None and get_active_upload(
-                    session,
-                    tenant_id=tenant_id,
-                    upload_id=doc.upload_id,
-                ) is None:
-                    return {
-                        "tenant_id": tenant_id,
-                        "document_id": document_id,
-                        "status": "skipped",
-                        "reason": "upload was deleted during verification",
-                    }
-                artifact = session.execute(
-                    select(ExtractionArtifact).where(
-                        ExtractionArtifact.upload_id == doc.upload_id
-                    )
-                ).scalar_one_or_none()
-                text = artifact.text_snippet if artifact is not None else ""
+        reextract_result = extract_structured.delay(
+            tenant_id=tenant_id,
+            document_id=document_id,
+            document_type=document_type,
+            gcs_key=gcs_key,
+            filename=filename,
+            reextract_attempt=reextract_attempt + 1,
+        )
+        return {
+            "tenant_id": tenant_id,
+            "document_id": document_id,
+            "document_type": document_type,
+            "status": "escalated_for_reextract",
+            "reason": f"max P(wrong) {verification.max_wrong_prob} exceeds threshold",
+            "reextract_task_id": str(reextract_result.id),
+        }
 
-        if text:
-            reextract_result = extract_structured.delay(
-                tenant_id=tenant_id,
-                document_id=document_id,
-                document_type=document_type,
-                gcs_key=gcs_key or doc.gcs_key,
-                filename=filename or doc.filename,
-            )
-            return {
-                "tenant_id": tenant_id,
-                "document_id": document_id,
-                "document_type": document_type,
-                "status": "escalated_for_reextract",
-                "reason": f"max P(wrong) {verification.max_wrong_prob} > threshold {_ESCALATION_THRESHOLD}",
-                "verification": {
-                    "field_wrong_prob": verification.field_wrong_prob,
-                    "max_wrong_prob": verification.max_wrong_prob,
-                },
-                "reextract_task_id": str(reextract_result.id),
-            }
+    if verification.any_wrong:
+        return _route_to_review(
+            tenant_id, doc_key, "Verification failed after re-extraction attempts.",
+            extracted_data,
+        )
 
     # Stage 6 and 7 share a short transaction guarded by the upload lease.
     # Cancellation either waits for this transaction and removes its output,
@@ -1721,6 +1725,19 @@ def verify_and_upsert(
                     "status": "skipped",
                     "reason": "document was deleted before persistence",
                 }
+            if doc.upload_id is not None:
+                current_artifact = session.execute(
+                    select(ExtractionArtifact).where(
+                        ExtractionArtifact.upload_id == doc.upload_id,
+                        ExtractionArtifact.tenant_id == tenant_id,
+                    )
+                ).scalar_one_or_none()
+                if current_artifact is not None and current_artifact.review_status == "committed":
+                    return {
+                        "tenant_id": tenant_id,
+                        "document_id": document_id,
+                        "status": "already_committed",
+                    }
             vendor_id = _resolve_vendor(session, tenant_id, vendor_name)
             if document_type == "invoice":
                 entity_id = _upsert_invoice(
@@ -1753,6 +1770,16 @@ def verify_and_upsert(
             doc = session.get(DocumentRow, doc_key, populate_existing=True)
             if doc is not None and entity_id is not None:
                 doc.status = "extracted"
+                if doc.upload_id is not None:
+                    artifact = session.execute(
+                        select(ExtractionArtifact).where(
+                            ExtractionArtifact.upload_id == doc.upload_id,
+                            ExtractionArtifact.tenant_id == tenant_id,
+                        )
+                    ).scalar_one_or_none()
+                    if artifact is not None and artifact.review_status == "pending":
+                        artifact.review_status = None
+                        artifact.review_data = None
 
                 # Documents Explorer reads the canonical vendor link from the
                 # document/upload rows. Keep those links in sync with the
@@ -1903,40 +1930,11 @@ def verify_and_upsert(
             "review": review_data,
         }
     except Exception as exc:
-        logger.warning(
-            "verify_upsert_failed",
-            tenant_id=tenant_id,
-            document_id=document_id,
+        logger.exception(
+            "verify_upsert_failed", tenant_id=tenant_id, document_id=document_id,
             error_class=type(exc).__name__,
         )
-        try:
-            engine = get_sync_engine()
-            with Session(engine) as session:
-                doc = session.get(DocumentRow, doc_key)
-                if doc is not None and doc.tenant_id == tenant_id:
-                    if doc.upload_id is not None:
-                        upload = get_active_upload(
-                            session,
-                            tenant_id=tenant_id,
-                            upload_id=doc.upload_id,
-                            lock=True,
-                        )
-                        if upload is None:
-                            return {
-                                "tenant_id": tenant_id,
-                                "document_id": document_id,
-                                "status": "skipped",
-                                "reason": "upload was deleted during verification",
-                            }
-                    doc = session.get(DocumentRow, doc_key, populate_existing=True)
-                    if doc is not None:
-                        doc.status = "review_needed"
-                        session.commit()
-        except Exception:
-            pass
-        return {
-            "tenant_id": tenant_id,
-            "document_id": document_id,
-            "status": "review_needed",
-            "error": str(exc),
-        }
+        return _route_to_review(
+            tenant_id, doc_key, f"Structured data persistence failed: {exc}",
+            extracted_data,
+        )

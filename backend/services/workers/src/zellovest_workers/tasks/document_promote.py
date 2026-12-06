@@ -29,6 +29,7 @@ from zellovest_shared.db.session import get_sync_engine
 from zellovest_shared.logging_conf import get_logger
 from zellovest_workers.celery_app import QUEUE_DOCUMENTS, celery_app
 from zellovest_workers.tasks.document_lifecycle import get_active_upload
+from zellovest_workers.tasks.document_review import mark_review_needed
 
 logger = get_logger(__name__)
 
@@ -186,6 +187,18 @@ def promote_document(
                 document_type=document_type,
             )
 
+        if document.status == "staged":
+            reason = (
+                "Structured extraction is pending."
+                if document_type in STRUCTURED_EXTRACTION_TYPES
+                else f"No structured extraction schema for document type {document_type}."
+            )
+            mark_review_needed(
+                session, document, reason,
+                in_progress=document_type in STRUCTURED_EXTRACTION_TYPES,
+            )
+            session.commit()
+
         document_id = str(document.id)
         document_gcs_key = document.gcs_key
         document_filename = document.filename
@@ -220,6 +233,11 @@ def promote_document(
             filename=document_filename,
         )
         extraction_task_id = str(extract_result.id)
+        logger.info(
+            "structured_extract_enqueued", tenant_id=tenant_id,
+            document_id=document_id, document_type=document_type,
+            task_id=extraction_task_id,
+        )
 
     return {
         "tenant_id": tenant_id,
