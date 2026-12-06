@@ -50,7 +50,7 @@ def test_contracts_discovery_endpoint_auth():
     assert authed.status_code == 200
     data = authed.json()
     assert data["server"] == MCP_PROCUREMENT
-    assert len(data["tools"]) == 14
+    assert len(data["tools"]) == 15
 
 
 def test_procurement_tool_validation():

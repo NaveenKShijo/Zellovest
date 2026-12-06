@@ -77,8 +77,8 @@ def test_explicit_retry_recovers_only_an_indexing_failure(monkeypatch):
     artifact = SimpleNamespace(artifact_gcs_key="artifact.json", updated_at=None)
     session = MagicMock()
     session.__enter__.return_value = session
-    session.get.side_effect = lambda model, *args, **kwargs: document if model is Document else upload
-    session.query.return_value.filter_by.return_value.with_for_update.return_value.one_or_none.return_value = artifact
+    session.get.side_effect = lambda model, *args, **kwargs: document if model is Document else None
+    session.execute.return_value.scalar_one_or_none.side_effect = [upload, artifact, upload]
     reader = MagicMock()
     reader.download_bytes.return_value = json.dumps({"extraction": {"full_text": "Contract"}}).encode()
     monkeypatch.setattr(document_index, "get_sync_engine", lambda: None)

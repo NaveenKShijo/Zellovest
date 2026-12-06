@@ -179,6 +179,26 @@ _PROCUREMENT_TOOLS: tuple[ToolContract, ...] = (
         timeout_seconds=10.0,
     ),
     ToolContract(
+        name="list_vendor_contracts",
+        server=MCP_PROCUREMENT,
+        description="List a vendor's agreements, including their dates and source documents.",
+        input_schema=_object({
+            "vendor_id": _UUID,
+            "vendor_name": {"type": "string", "maxLength": 256},
+            "document_id": _UUID,
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+            "offset": {"type": "integer", "minimum": 0, "maximum": 10000, "default": 0},
+        }),
+        output_schema=_object(
+            {"contracts": {"type": "array"}, "total_matching": {"type": "integer"}},
+            ("contracts", "total_matching"),
+        ),
+        auth_scope="procurement.contract.read",
+        risk_class="read_only",
+        operation="read",
+        timeout_seconds=15.0,
+    ),
+    ToolContract(
         name="get_contract",
         server=MCP_PROCUREMENT,
         description=(
@@ -190,6 +210,9 @@ _PROCUREMENT_TOOLS: tuple[ToolContract, ...] = (
                 "contract_id": _UUID,
                 "contract_number": {"type": "string", "maxLength": 128},
                 "include_versions": {"type": "boolean", "default": True},
+                "as_of": {"type": "string", "format": "date"},
+                "terms_limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100},
+                "terms_offset": {"type": "integer", "minimum": 0, "maximum": 10000, "default": 0},
             }
         ),
         output_schema=_object(
@@ -311,7 +334,7 @@ _PROCUREMENT_TOOLS: tuple[ToolContract, ...] = (
         server=MCP_PROCUREMENT,
         description=(
             "Return upcoming contract renewals with notice deadlines, urgency "
-            "badges, annual contract value, and measured seat utilization."
+            "badges and measured seat utilization. Contract value is unavailable unless verified."
         ),
         input_schema=_object(
             {

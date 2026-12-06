@@ -195,7 +195,13 @@ export function useApi() {
 
       stream: async (
         question: string,
-        options?: { vendorId?: string; conversationId?: string; autoExecuteActions?: boolean },
+        options?: {
+          vendorId?: string;
+          vendorName?: string;
+          conversationId?: string;
+          autoExecuteActions?: boolean;
+          resetSubject?: boolean;
+        },
         onEvent?: (event: AskAIStreamEvent) => void,
         signal?: AbortSignal
       ): Promise<AskAIResponse> => {
@@ -208,7 +214,11 @@ export function useApi() {
           },
           body: JSON.stringify({
             question,
-            context: { vendor_id: options?.vendorId || null },
+            context: {
+              vendor_id: options?.vendorId || null,
+              vendor_name: options?.vendorId ? options?.vendorName || null : null,
+              ...(options?.resetSubject ? { reset_subject: true } : {}),
+            },
             conversation_id: options?.conversationId,
             auto_execute_actions: options?.autoExecuteActions ?? false,
           }),

@@ -37,9 +37,10 @@ def test_planner_preserves_explicit_vendor_and_document(monkeypatch: pytest.Monk
     plan = AgentPlanner().plan(question="renewal", context={"vendor_id": vendor,
                                "document_id": document}, history=[],
                                registry=ToolRegistry(PROCUREMENT_ROLE))
-    assert plan.steps[0].arguments["vendor_id"] == vendor
-    assert plan.steps[0].arguments["document_id"] == document
-    assert "vendor_name" not in plan.steps[0].arguments
+    search = next(step for step in plan.steps if step.tool == "search_contracts")
+    assert search.arguments["vendor_id"] == vendor
+    assert search.arguments["document_id"] == document
+    assert "vendor_name" not in search.arguments
 
 
 def test_fallback_decomposes_questions_with_bounded_scoped_steps() -> None:
@@ -229,7 +230,10 @@ async def test_document_service_resolves_tenant_vendor_and_date_filters(
         """Return a matching child while recording the generated filters."""
         observed.update(kwargs)
         return [{"tenant_id": "tenant-a", "document_id": str(doc_a),
-                 "chunk_id": "chunk", "content": "source", "page": 1}]
+                 "vendor_id": None, "document_type": "invoice",
+                 "chunk_id": "chunk", "content": "source", "page": 1},
+                {"tenant_id": "tenant-b", "document_id": str(doc_b),
+                 "chunk_id": "outside-scope", "content": "other tenant", "page": 1}]
 
     monkeypatch.setattr(documents, "async_session_context", fake_session)
     monkeypatch.setattr(documents, "rag_search_documents", fake_search)
@@ -239,7 +243,11 @@ async def test_document_service_resolves_tenant_vendor_and_date_filters(
             vendor_name="Acme", date_from="2024-01-01", date_to="2024-01-31", limit=5,
         )
         assert len(rows) == 1
-        assert observed["vendor_id"] == str(vendor_a)
+        assert observed["vendor_id"] is None
         assert observed["document_ids"] == [str(doc_a)]
+        assert observed["document_type"] is None
+        assert observed["fail_on_missing_collection"] is True
+        assert rows[0]["vendor_id"] == str(vendor_a)
+        assert rows[0]["document_type"] == "contract"
     finally:
         await engine.dispose()

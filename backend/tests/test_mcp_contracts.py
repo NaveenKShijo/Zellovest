@@ -15,7 +15,7 @@ from zellovest_shared.mcp_contracts import (
 
 
 def test_mcp_servers_and_counts():
-    """Exactly three logical MCP servers with 34 tools total (PRD 25.1 / 25.12)."""
+    """Exactly three logical MCP servers with 35 tools total (PRD 25.1 / 25.12)."""
     assert len(MCP_SERVERS) == 3
     assert set(MCP_SERVERS) == {MCP_PROCUREMENT, MCP_DOCUMENTS, MCP_EXTERNAL}
 
@@ -23,19 +23,20 @@ def test_mcp_servers_and_counts():
     doc_tools = contracts_for_server(MCP_DOCUMENTS)
     ext_tools = contracts_for_server(MCP_EXTERNAL)
 
-    # MCP-1 has 14 tools, including bounded commercial-history investigation.
-    assert len(proc_tools) == 14
+    # MCP-1 includes vendor agreement discovery.
+    assert len(proc_tools) == 15
     # MCP-2 has 10 tools
     assert len(doc_tools) == 10
     # MCP-3 has 10 tools
     assert len(ext_tools) == 10
-    assert len(TOOL_CONTRACTS) == 34
+    assert len(TOOL_CONTRACTS) == 35
 
 
 def test_mcp1_procurement_tool_names():
-    """Verify all 14 MCP-1 Procurement Intelligence tools exist."""
+    """Verify all 15 MCP-1 Procurement Intelligence tools exist."""
     expected = {
         "get_vendor",
+        "list_vendor_contracts",
         "get_contract",
         "get_invoice",
         "get_purchase_order",

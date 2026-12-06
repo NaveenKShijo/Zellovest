@@ -150,6 +150,29 @@ def test_search_filters_both_branches_and_rejects_mismatched_parent(qdrant: Qdra
     assert {"key": "tenant_id", "match": {"value": "tenant-a"}} in scroll["filter"]["must"]
 
 
+def test_hybrid_search_falls_back_without_weakening_scope(
+    qdrant: QdrantStub, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dense-provider outage uses sparse search with the same document boundary."""
+    def unavailable(*args: Any, **kwargs: Any) -> None:
+        """Simulate an unavailable dense embedding provider."""
+        raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(rag, "_voyage_embeddings", unavailable)
+    qdrant.query_points = [{"payload": {"tenant_id": "tenant-a", "document_id": "doc",
+                                         "chunk_id": "chunk", "content": "notice"},
+                            "score": 0.5}]
+    rows = rag.search_documents(tenant_id="tenant-a", query="notice", document_ids=["doc"])
+    assert len(rows) == 1 and rows.degraded
+    query = next(body for _, url, body in qdrant.writes if url.endswith("/points/query"))
+    assert query["using"] == "sparse"
+    assert {"key": "tenant_id", "match": {"value": "tenant-a"}} in query["filter"]["must"]
+    assert {"key": "document_id", "match": {"any": ["doc"]}} in query["filter"]["must"]
+    monkeypatch.setattr(rag, "_sparse_query", unavailable)
+    with pytest.raises(RuntimeError, match="both document search encoders"):
+        rag.search_documents(tenant_id="tenant-a", query="notice", document_ids=["doc"])
+
+
 def test_layout_deduplicates_table_blocks_and_repeats_headers() -> None:
     """Table fragments retain headers and table text is not indexed twice."""
     row = "item " * 200

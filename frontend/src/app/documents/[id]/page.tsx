@@ -1,9 +1,9 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
-import { useParams } from 'next/navigation';
+import { useParams, useSearchParams } from 'next/navigation';
 import { DocumentDetail } from '@/types';
 import { useApi } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
@@ -59,7 +59,15 @@ const INITIAL_VIEW: DetailView = { status: 'loading', detail: null, message: nul
  * The document id is the uploads lease id — one row per GCS object.
  */
 export default function DocumentDetailPage() {
+    return <Suspense fallback={<div>Loading document…</div>}><DocumentDetailContent /></Suspense>;
+}
+
+/** Load a document and honor the page selected by a source citation. */
+function DocumentDetailContent() {
     const params = useParams<{ id: string }>();
+    const searchParams = useSearchParams();
+    const requestedPage = Number(searchParams.get('page'));
+    const linkedPage = Number.isInteger(requestedPage) && requestedPage > 0 ? requestedPage : null;
     const documentId = typeof params.id === 'string' ? params.id : Array.isArray(params.id) ? params.id[0] : null;
 
     const api = useApi();
@@ -278,7 +286,7 @@ export default function DocumentDetailPage() {
                     filename={detail?.filename ?? 'document'}
                     document={detail}
                     highlightedField={citedField}
-                    highlightedPage={citedPage}
+                    highlightedPage={citedPage ?? linkedPage}
                     onFieldCite={handleFieldCite}
                 />
                 {detail && (

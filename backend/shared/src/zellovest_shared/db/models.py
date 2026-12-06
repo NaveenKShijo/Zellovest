@@ -41,6 +41,36 @@ from sqlalchemy.types import JSON
 from zellovest_shared.db.base import Base
 
 
+class DocumentIndexRequest(Base):
+    """Durable, coalesced request to synchronize one document's search index."""
+
+    __tablename__ = "document_index_requests"
+
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
+    )
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1)
+    requested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class DocumentSearchIndexState(Base):
+    """Last published or independently verified source generation."""
+
+    __tablename__ = "document_search_index_state"
+
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
+    )
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    source_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class ConnectionStatus(str, enum.Enum):
     """OAuth connection lifecycle state."""
 

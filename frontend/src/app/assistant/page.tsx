@@ -66,6 +66,7 @@ function AssistantContent() {
   const requestGeneration = useRef(0);
   const previewGeneration = useRef(0);
   const activeConversationRef = useRef<string | null>(null);
+  const scopeChangedRef = useRef(false);
 
   // Document Inspection Modal State (@ exact page + bbox)
   const [isDocModalOpen, setIsDocModalOpen] = useState(false);
@@ -141,6 +142,7 @@ function AssistantContent() {
     }
     setActiveConversationId(null);
     activeConversationRef.current = null;
+    scopeChangedRef.current = false;
     previewGeneration.current += 1;
     setIsHighRiskModalOpen(false);
     setPendingHighRiskAction(null);
@@ -184,6 +186,7 @@ function AssistantContent() {
         setHasOlderMessages(Boolean(history.has_older_messages));
         setLoadedMessageCount(history.messages?.length ?? 0);
         setVendorId(typeof history.context?.vendor_id === 'string' ? history.context.vendor_id : '');
+        scopeChangedRef.current = false;
         if (window.matchMedia('(max-width: 768px)').matches) setIsHistoryOpen(false);
       } catch (error) {
         if (generation === requestGeneration.current) {
@@ -270,8 +273,10 @@ function AssistantContent() {
         trimmed,
         {
           vendorId: vendorId || undefined,
+          vendorName: vendors.find((vendor) => vendor.id === vendorId)?.canonicalName,
           conversationId: activeConversationId || undefined,
           autoExecuteActions: false,
+          resetSubject: scopeChangedRef.current,
         },
         (event) => {
           if (generation !== requestGeneration.current) return;
@@ -279,6 +284,7 @@ function AssistantContent() {
             resolvedConversationId = event.conversation_id;
             setActiveConversationId(event.conversation_id);
             activeConversationRef.current = event.conversation_id;
+            scopeChangedRef.current = false;
           } else if (event.type === 'plan') {
             currentIntent = event.intent;
             setStreamingIntent(event.intent);
@@ -551,7 +557,10 @@ function AssistantContent() {
           <select
             id="vendor-scope"
             value={vendorId}
-            onChange={(event) => setVendorId(event.target.value)}
+            onChange={(event) => {
+              scopeChangedRef.current = true;
+              setVendorId(event.target.value);
+            }}
             disabled={isAsking}
           >
             <option value="">All enterprise suppliers</option>
@@ -658,7 +667,7 @@ function AssistantContent() {
                   const isUser = message.role === 'user';
                   const confirmedZeros =
                     message.sections?.facts.filter((f) =>
-                      f.toLowerCase().includes('zero') || f.toLowerCase().includes('0 ')
+                      /\bconfirmed zero\b|\b(?:no|zero)\b[^.]{0,100}\b(?:detected|found|recorded|confirmed)\b/i.test(f)
                     ) || [];
 
                   return (
@@ -678,6 +687,7 @@ function AssistantContent() {
                         <TelemetryChips
                           intent={message.intent}
                           toolCalls={message.tool_calls}
+                          dataGaps={message.data_gaps}
                           processingTimeMs={message.processing_time_ms}
                         />
                       )}

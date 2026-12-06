@@ -57,6 +57,7 @@ class EvidenceItem(BaseModel):
     server: str
     source_id: str | None = None
     document_id: str | None = None
+    upload_id: str | None = None
     chunk_id: str | None = None
     page: int | None = None
     section: str | None = None

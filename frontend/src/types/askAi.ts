@@ -20,6 +20,7 @@ export interface EvidenceItem {
   server: string;
   source_id?: string | null;
   document_id?: string | null;
+  upload_id?: string | null;
   chunk_id?: string | null;
   page?: number | null;
   section?: string | null;

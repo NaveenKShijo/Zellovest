@@ -8,7 +8,8 @@ import math
 import re
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -27,6 +28,15 @@ class VoyageRateLimitError(RuntimeError):
     def __init__(self, retry_after_seconds: int) -> None:
         super().__init__("Voyage AI rate limit reached")
         self.retry_after_seconds = max(retry_after_seconds, 1)
+
+
+class RetrievalResults(list[dict[str, Any]]):
+    """Search hits plus an indication that one hybrid branch was unavailable."""
+
+    def __init__(self, rows: list[dict[str, Any]], *, degraded: bool = False) -> None:
+        """Preserve the list interface used by existing retrieval callers."""
+        super().__init__(rows)
+        self.degraded = degraded
 
 
 _DENSE_NAME = "dense"
@@ -331,6 +341,7 @@ def index_document(
     filename: str, artifact: dict[str, Any], vendor_name: str | None = None,
     created_at: datetime | None = None, source_version: str | None = None,
     collection: str | None = None,
+    publication_guard: Callable[[], AbstractContextManager[Any]] | None = None,
 ) -> int:
     """Stage a complete generation before publishing and retiring older points.
 
@@ -409,7 +420,8 @@ def index_document(
         point["payload"]["expected_children"] = len(passages)
         point["payload"]["expected_parents"] = len(parents)
 
-    with httpx.Client(timeout=60) as client:
+    guard = publication_guard() if publication_guard else nullcontext()
+    with guard, httpx.Client(timeout=60) as client:
         headers = _qdrant_headers()
         aliases: dict[str, str] = {}
         if len(collections) > 1:
@@ -696,13 +708,36 @@ def search_documents(
         {"key": "index_state", "match": {"value": "staged"}},
         {"key": "record_type", "match": {"value": "parent"}},
     ]}
-    dense = _voyage_embeddings([query], input_type="query")[0] if technique != "sparse" else None
-    sparse = _sparse_query(query) if technique != "dense" else None
+    dense = None
+    sparse = None
+    degraded = False
+    hybrid = technique in {"hybrid", "hybrid_rerank"}
+    if technique != "sparse":
+        try:
+            dense = _voyage_embeddings([query], input_type="query")[0]
+        except Exception as exc:
+            if not hybrid:
+                raise
+            degraded = True
+            logger.warning("rag_dense_query_unavailable", tenant_id=tenant_id,
+                           error_class=type(exc).__name__)
+    if technique != "dense":
+        try:
+            sparse = _sparse_query(query)
+        except Exception as exc:
+            if not hybrid:
+                raise
+            degraded = True
+            logger.warning("rag_sparse_query_unavailable", tenant_id=tenant_id,
+                           error_class=type(exc).__name__)
+    if dense is None and sparse is None:
+        raise RuntimeError("both document search encoders are unavailable")
+    effective_technique = ("sparse" if dense is None else "dense" if sparse is None else technique)
     with httpx.Client(timeout=30) as client:
         headers = _qdrant_headers()
         base = f"{_qdrant_url()}/collections/{collection}/points/query"
         candidate_limit = min(200, max(limit * 4, 20))
-        if technique in {"hybrid", "hybrid_rerank"}:
+        if effective_technique in {"hybrid", "hybrid_rerank"}:
             request_body = {"prefetch": [
                 {"query": dense, "using": _DENSE_NAME, "filter": query_filter,
                  "limit": candidate_limit * 3},
@@ -711,8 +746,9 @@ def search_documents(
             ], "query": {"fusion": "rrf"}, "filter": query_filter,
                 "limit": candidate_limit, "with_payload": True}
         else:
-            request_body = {"query": dense if technique == "dense" else sparse,
-                            "using": _DENSE_NAME if technique == "dense" else _SPARSE_NAME,
+            request_body = {"query": dense if effective_technique == "dense" else sparse,
+                            "using": (_DENSE_NAME if effective_technique == "dense"
+                                      else _SPARSE_NAME),
                             "filter": query_filter, "limit": candidate_limit, "with_payload": True}
         response = client.post(base, headers=headers, json=request_body)
         if response.status_code == 404:
@@ -743,8 +779,6 @@ def search_documents(
         except Exception as exc:
             logger.warning("rag_rerank_failed", tenant_id=tenant_id,
                            error_class=type(exc).__name__)
-            if fail_on_missing_collection:
-                raise
     # Keep one strongest hit per parent to avoid consuming the context with
     # overlapping siblings. Retain legacy rows without a parent independently.
     unique: list[dict[str, Any]] = []
@@ -766,7 +800,7 @@ def search_documents(
     logger.info("rag_search_completed", tenant_id=tenant_id, technique=technique,
                 candidate_count=len(rows), result_count=len(unique),
                 elapsed_ms=int((time.perf_counter() - started) * 1000))
-    return unique
+    return RetrievalResults(unique, degraded=degraded)
 
 
 def sample_indexed_contexts(

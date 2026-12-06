@@ -13,6 +13,7 @@ The executor is where PRD 24-25 become concrete:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from dataclasses import dataclass, field
@@ -46,6 +47,45 @@ _DOCUMENT_SEARCH_TOOLS = frozenset(
 _MAX_EVIDENCE_PER_CALL = 8
 _MAX_ADJACENT_EVIDENCE_PER_CALL = 4
 _MAX_EXCERPT_CHARS = 1200
+
+
+def _user_facing_gap_message(
+    *, tool: str | None, server: str | None, code: str, retryable: bool,
+) -> str:
+    """Map source failures to concise, non-technical user-facing language."""
+    if code == "no_matches":
+        return "No matching passages were found in the connected procurement documents."
+    if code == "no_eligible_documents":
+        return "There are no documents on file for the selected scope."
+    if code == "index_pending":
+        return "Some documents are still being prepared for search. Please retry shortly."
+    if code == "index_unverified":
+        return "Some documents are on file, but their search availability has not been verified."
+    if code == "degraded_search":
+        return "Document search is partially available, so some supporting passages may be missing."
+    if code == "partial_results":
+        return "Some agreement records could not be included in this answer."
+    if retryable or code in {"timeout", "unavailable", "integration_unavailable", "circuit_open"}:
+        if tool in _DOCUMENT_SEARCH_TOOLS:
+            return (
+                "Procurement document search is temporarily unavailable, so I couldn't "
+                "verify the requested contract or document details. Please retry shortly."
+            )
+        if server == "mcp-1-procurement" or (tool or "").startswith(
+            ("get_", "find_", "calculate_")
+        ):
+            return (
+                "Vendor procurement records are temporarily unavailable, so I couldn't "
+                "verify the requested information. Please retry shortly."
+            )
+        return "A connected procurement source is temporarily unavailable. Please retry shortly."
+    if code == "not_found":
+        return "The requested vendor or record could not be found in this workspace."
+    if code == "scope_mismatch":
+        return "The requested record could not be verified for the selected vendor."
+    if code in {"forbidden", "invalid_arguments"}:
+        return "The requested information could not be retrieved with the current scope."
+    return "The requested information could not be verified from the connected source."
 
 
 @dataclass
@@ -128,6 +168,7 @@ def _document_evidence(
                 tool=tool,
                 server=server,
                 document_id=str(chunk.get("document_id") or "") or None,
+                upload_id=str(chunk.get("upload_id") or "") or None,
                 chunk_id=str(chunk.get("chunk_id") or "") or None,
                 page=int(page) if isinstance(page, int) else None,
                 section=str(section) if section else None,
@@ -161,6 +202,7 @@ def _document_evidence(
             evidence_id=f"ev-{start_index + len(items)}", kind="document",
             title=str(chunk.get("filename") or "Document"), tool=tool, server=server,
             document_id=str(chunk.get("document_id") or "") or None, page=page,
+            upload_id=str(chunk.get("upload_id") or "") or None,
             section=str(neighbor.get("section") or "") or None,
             excerpt=_excerpt(content, 1000), source_context=_excerpt(content, 3200),
             source_parent_id=str(neighbor.get("parent_id") or "") or None,
@@ -179,6 +221,8 @@ def _structured_evidence(
     if server == "mcp-3-external":
         kind = "external"
     summary = str(data.get("summary") or "").strip() or f"{tool} result"
+    vendor = data.get("vendor") if isinstance(data.get("vendor"), dict) else {}
+    source = data.get("source_document") if isinstance(data.get("source_document"), dict) else {}
     return EvidenceItem(
         evidence_id=f"ev-{start_index}",
         kind=kind,  # type: ignore[arg-type]
@@ -187,13 +231,17 @@ def _structured_evidence(
         server=server,
         source_id=str(
             data.get("vendor_id")
+            or vendor.get("id")
             or data.get("contract_id")
             or data.get("invoice_id")
             or data.get("document_id")
             or ""
         )
         or None,
+        document_id=str(source.get("document_id") or "") or None,
+        upload_id=str(source.get("upload_id") or "") or None,
         excerpt=_excerpt(data),
+        source_context=json.dumps(data, default=str, ensure_ascii=False),
         as_of=str(data.get("as_of") or "") or None,
     )
 
@@ -229,8 +277,36 @@ class PlanExecutor:
         registry = self.pool.registry_for(identity.role)
         evidence_index = 0
         seen_document_parents: set[tuple[str, str]] = set()
+        parallel_outcomes: dict[int, ToolOutcome] = {}
+        visible = [registry.get(step.tool) for step in plan.steps]
+        if plan.steps and all(contract is not None and contract.operation == "read"
+                              for contract in visible):
+            # Every argument is fixed by the validated plan. Keep writes and
+            # action previews sequential; only independent reads run together.
+            outcomes = await asyncio.gather(*(
+                self._call(contract, step, identity, execute_write=True)
+                for contract, step in zip(visible, plan.steps, strict=True)
+                if contract is not None
+            ), return_exceptions=True)
+            for index, outcome in enumerate(outcomes):
+                if isinstance(outcome, asyncio.CancelledError):
+                    raise outcome
+                if isinstance(outcome, BaseException):
+                    contract = visible[index]
+                    assert contract is not None
+                    logger.warning("ask_ai_read_failed", tool=plan.steps[index].tool,
+                                   error_class=type(outcome).__name__)
+                    parallel_outcomes[index] = ToolOutcome(
+                        tool=plan.steps[index].tool, server=contract.server,
+                        risk_class=contract.risk_class, operation=contract.operation,
+                        purpose=plan.steps[index].purpose, success=False,
+                        error_code="unavailable", error_message="Source temporarily unavailable",
+                        retryable=True,
+                    )
+                else:
+                    parallel_outcomes[index] = outcome
 
-        for step in plan.steps:
+        for index, step in enumerate(plan.steps):
             contract = registry.get(step.tool)
             if contract is None:  # pragma: no cover - planner guarantees visibility
                 continue
@@ -257,7 +333,29 @@ class PlanExecutor:
                 )
                 continue
 
-            outcome = await self._call(contract, step, identity, execute_write=True)
+            outcome = parallel_outcomes.get(index)
+            if outcome is None:
+                outcome = await self._call(contract, step, identity, execute_write=True)
+            expected_vendor = plan.extra.get("scope_vendor_id")
+            scoped_records = {
+                "get_contract": "contract", "get_invoice": "invoice",
+                "get_purchase_order": "purchase_order", "get_reconciliation_exception": "invoice",
+            }
+            if outcome.success and expected_vendor and step.tool in scoped_records:
+                record = (outcome.data or {}).get(scoped_records[step.tool])
+                actual_vendor = record.get("vendor_id") if isinstance(record, dict) else None
+                if not actual_vendor or str(actual_vendor) != str(expected_vendor):
+                    outcome.success = False
+                    outcome.error_code = "scope_mismatch"
+                    outcome.error_message = (
+                        "The record could not be verified for the selected vendor."
+                    )
+                    logger.warning(
+                        "ask_ai_record_scope_mismatch",
+                        tenant_id=identity.tenant_id,
+                        correlation_id=identity.correlation_id,
+                        tool=step.tool,
+                    )
             result.outcomes.append(outcome)
             result.tool_calls.append(
                 ToolCall(
@@ -279,7 +377,12 @@ class PlanExecutor:
                         tool=step.tool,
                         server=contract.server,
                         code=outcome.error_code or "unavailable",
-                        message=outcome.error_message or "tool unavailable",
+                        message=_user_facing_gap_message(
+                            tool=step.tool,
+                            server=contract.server,
+                            code=outcome.error_code or "unavailable",
+                            retryable=outcome.retryable,
+                        ),
                         retryable=outcome.retryable,
                     )
                 )
@@ -298,13 +401,21 @@ class PlanExecutor:
                     item.evidence_id = f"ev-{evidence_index + len(unique_items)}"
                     unique_items.append(item)
                 items = unique_items
-                if not items and int(data.get("count") or 0) == 0:
+                search_status = str(data.get("search_status") or "")
+                if (search_status in {"index_pending", "degraded_search"}
+                        or (not items and int(data.get("count") or 0) == 0)):
+                    gap_code = search_status if search_status in {
+                        "no_eligible_documents", "index_pending", "index_unverified",
+                        "degraded_search",
+                    } else "no_matches"
                     result.data_gaps.append(
                         DataGap(
                             tool=step.tool,
                             server=contract.server,
-                            code="no_matches",
-                            message="no indexed passages matched this query",
+                            code=gap_code,
+                            message=_user_facing_gap_message(tool=step.tool, server=contract.server,
+                                                             code=gap_code, retryable=False),
+                            retryable=gap_code == "index_pending",
                         )
                     )
             else:

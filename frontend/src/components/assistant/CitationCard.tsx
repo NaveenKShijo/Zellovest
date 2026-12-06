@@ -17,6 +17,11 @@ interface CitationCardProps {
   ) => void;
 }
 
+/** Avoid exposing raw structured payloads when older citations have no summary. */
+function isReadableExcerpt(excerpt?: string | null): boolean {
+  return Boolean(excerpt && !/^[\s]*[\[{]\s*["{\[]/.test(excerpt));
+}
+
 /**
  * CitationCard: Interactive Evidence Card (PRD #23 & #25.8)
  *
@@ -30,12 +35,14 @@ export const CitationCard: React.FC<CitationCardProps> = ({
   index,
   onOpenDocument,
 }) => {
-  const documentId = evidenceItem?.document_id || citation.source_id;
+  const documentId = evidenceItem?.upload_id || evidenceItem?.document_id || citation.source_id;
   const page = evidenceItem?.page ?? citation.page ?? 1;
   const section = evidenceItem?.section;
   const bbox = evidenceItem?.bbox ?? citation.bbox;
-  const excerpt = evidenceItem?.excerpt || citation.excerpt;
-  const isDocument = citation.source_type === 'document' || evidenceItem?.kind === 'document';
+  const excerpt = isReadableExcerpt(citation.excerpt)
+    ? citation.excerpt
+    : isReadableExcerpt(evidenceItem?.excerpt) ? evidenceItem?.excerpt : null;
+  const isDocument = citation.source_type === 'document' || evidenceItem?.kind === 'document' || Boolean(evidenceItem?.upload_id);
 
   const handleClick = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -103,7 +110,7 @@ export const CitationCard: React.FC<CitationCardProps> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-          {isDocument && (
+          {isDocument && (evidenceItem?.page != null || citation.page != null) && (
             <span
               style={{
                 fontSize: '10.5px',
@@ -116,23 +123,6 @@ export const CitationCard: React.FC<CitationCardProps> = ({
               }}
             >
               Page {page}
-            </span>
-          )}
-
-          {bbox && (
-            <span
-              style={{
-                fontSize: '10px',
-                fontWeight: 700,
-                padding: '2px 5px',
-                borderRadius: '4px',
-                backgroundColor: '#fff3e0',
-                color: '#e65100',
-                border: '1px solid #ffe0b2',
-              }}
-              title="Exact bounding-box coordinates indexed"
-            >
-              BBox ✦
             </span>
           )}
 
@@ -153,7 +143,7 @@ export const CitationCard: React.FC<CitationCardProps> = ({
                 padding: '2px 4px',
               }}
             >
-              <span>View @ Page</span>
+              <span>{evidenceItem?.page != null || citation.page != null ? 'View page' : 'View document'}</span>
               <span aria-hidden="true">↗</span>
             </button>
           )}

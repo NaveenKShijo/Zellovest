@@ -16,7 +16,8 @@ logger = get_logger(__name__)
 
 
 def _completion(
-    system: str, user: str, *, temperature: float = 0.0, model_override: str | None = None
+    system: str, user: str, *, temperature: float = 0.0, model_override: str | None = None,
+    max_tokens: int | None = None, timeout_seconds: float | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Call the configured LLM without logging prompts or generated content."""
     from zellovest_agentic.config import get_agentic_reasoning_settings
@@ -31,13 +32,15 @@ def _completion(
                 json={
                     "model": model,
                     "temperature": temperature,
+                    "max_tokens": max_tokens or settings.llm_max_tokens,
                     "response_format": {"type": "json_object"},
                     "messages": [
                         {"role": "system", "content": system},
                         {"role": "user", "content": user},
                     ],
                 },
-                timeout=settings.groq_timeout_seconds,
+                timeout=min(settings.groq_timeout_seconds, timeout_seconds)
+                if timeout_seconds else settings.groq_timeout_seconds,
             )
             response.raise_for_status()
             body = response.json()
@@ -61,9 +64,10 @@ def _completion(
                 + "/chat/completions",
                 headers={"Authorization": f"Bearer {settings.openai_api_key}"},
                 json={"model": model, "temperature": temperature,
+                      "max_tokens": max_tokens or settings.llm_max_tokens,
                       "messages": [{"role": "system", "content": system},
                                    {"role": "user", "content": user}]},
-                timeout=90,
+                timeout=timeout_seconds or 90,
             )
             response.raise_for_status()
             body = response.json()
@@ -80,10 +84,10 @@ def _completion(
                 "https://api.anthropic.com/v1/messages",
                 headers={"x-api-key": settings.anthropic_api_key,
                          "anthropic-version": "2023-06-01"},
-                json={"model": model, "max_tokens": settings.llm_max_tokens,
+                json={"model": model, "max_tokens": max_tokens or settings.llm_max_tokens,
                       "temperature": temperature, "system": system,
                       "messages": [{"role": "user", "content": user}]},
-                timeout=90,
+                timeout=timeout_seconds or 90,
             )
             response.raise_for_status()
             body = response.json()

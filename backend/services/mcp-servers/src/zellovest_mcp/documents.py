@@ -23,12 +23,16 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from zellovest_shared.config import get_settings
 from zellovest_shared.db.core import Vendor
-from zellovest_shared.db.models import ExtractionArtifact
+from zellovest_shared.db.models import (
+    DocumentIndexRequest,
+    DocumentSearchIndexState,
+    ExtractionArtifact,
+)
 from zellovest_shared.db.session import async_session_context
 from zellovest_shared.db.transact import Document, ExtractionProvenance
 from zellovest_shared.logging_conf import get_logger
 from zellovest_shared.mcp_contracts import MCP_DOCUMENTS
-from zellovest_shared.rag import hydrate_parent_passages, retain_existing_documents
+from zellovest_shared.rag import hydrate_parent_passages
 from zellovest_shared.rag import search_documents as rag_search_documents
 from zellovest_shared.workers.gcs_client import GcsStorageReader
 
@@ -45,6 +49,15 @@ documents = McpServerRuntime(
     display_name="Zellovest Document Knowledge MCP",
     version=SERVER_VERSION,
 )
+
+
+class SearchResults(list[dict[str, Any]]):
+    """List-compatible search results with an explicit readiness outcome."""
+
+    def __init__(self, rows: list[dict[str, Any]], status: str) -> None:
+        """Store matching passages and the reason for their completeness."""
+        super().__init__(rows)
+        self.status = status
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +146,7 @@ def _chunk_payload(payload: dict[str, Any], *, score: float | None = None) -> di
         "chunk_id": str(payload.get("chunk_id") or ""),
         "parent_id": payload.get("parent_id"),
         "document_id": str(payload.get("document_id") or ""),
+        "upload_id": payload.get("upload_id"),
         "vendor_id": payload.get("vendor_id"),
         "document_type": payload.get("document_type"),
         "filename": payload.get("filename"),
@@ -175,7 +189,7 @@ async def _semantic_search(
     document_types: list[str] | None = None,
     document_id: str | None = None,
     limit: int,
-) -> list[dict[str, Any]]:
+) -> SearchResults:
     """Run hybrid retrieval off the event loop and shape the citations."""
     if not vendor_id and vendor_name:
         # A named vendor is a hard constraint, never a hint that can silently
@@ -200,48 +214,68 @@ async def _semantic_search(
                 if len(matches) != 1:
                     raise invalid("vendor name is ambiguous or unavailable; select a vendor")
                 vendor_id = str(matches[0].id)
-    document_ids: list[str] | None = None
-    if date_from or date_to:
-        try:
-            start = date.fromisoformat(date_from) if date_from else None
-            end = date.fromisoformat(date_to) if date_to else None
-        except ValueError as exc:
-            raise invalid("date filters must be valid ISO dates") from exc
-        if start and end and start > end:
-            raise invalid("date_from must be on or before date_to")
-        async with async_session_context() as session:
-            statement = select(Document.id).where(Document.tenant_id == context.tenant_id)
-            if start:
-                statement = statement.where(
-                    Document.created_at >= datetime.combine(start, time.min, UTC)
-                )
-            if end:
-                statement = statement.where(
-                    Document.created_at <= datetime.combine(end, time.max, UTC)
-                )
-            if document_id:
-                try:
-                    statement = statement.where(Document.id == uuid.UUID(document_id))
-                except ValueError as exc:
-                    raise invalid("document_id must be a UUID") from exc
-            document_ids = [str(item) for item in (await session.scalars(statement)).all()]
+    try:
+        start = date.fromisoformat(date_from) if date_from else None
+        end = date.fromisoformat(date_to) if date_to else None
+        parsed_document = uuid.UUID(document_id) if document_id else None
+        parsed_vendor = uuid.UUID(vendor_id) if vendor_id else None
+    except ValueError as exc:
+        raise invalid("document/vendor IDs and date filters must be valid") from exc
+    if start and end and start > end:
+        raise invalid("date_from must be on or before date_to")
+
+    # PostgreSQL owns document scope. Qdrant payloads may lag human review or
+    # classification; filtering them by vendor/type would silently lose hits.
+    statement = select(Document).where(Document.tenant_id == context.tenant_id)
+    if parsed_vendor:
+        statement = statement.where(Document.vendor_id == parsed_vendor)
+    if parsed_document:
+        statement = statement.where(Document.id == parsed_document)
+    if document_type:
+        statement = statement.where(Document.document_type == document_type)
+    elif document_types:
+        statement = statement.where(Document.document_type.in_(document_types))
+    if start:
+        statement = statement.where(Document.created_at >= datetime.combine(start, time.min, UTC))
+    if end:
+        statement = statement.where(Document.created_at <= datetime.combine(end, time.max, UTC))
+    async with async_session_context() as session:
+        eligible = (await session.scalars(statement)).all()
+    document_ids = [str(item.id) for item in eligible]
+    if not document_ids:
+        return SearchResults([], "no_eligible_documents")
     try:
         passages = await asyncio.to_thread(
             rag_search_documents,
             tenant_id=context.tenant_id,
             query=query,
-            vendor_id=vendor_id,
-            document_type=document_type,
-            document_types=document_types,
-            document_id=document_id,
+            # Only tenant and authoritative document IDs are safe here.
+            vendor_id=None,
+            document_type=None,
+            document_types=None,
+            document_id=None,
             document_ids=document_ids,
             limit=min(200, limit * 2),
+            fail_on_missing_collection=True,
         )
+        degraded = bool(getattr(passages, "degraded", False))
         if passages:
+            # Recheck scope after the external call: a document may have been
+            # deleted or reassigned while embedding/search was in progress.
             async with async_session_context() as session:
-                passages = await retain_existing_documents(
-                    session, tenant_id=context.tenant_id, rows=passages
-                )
+                current = (await session.scalars(statement)).all()
+            metadata = {str(item.id): item for item in current}
+            passages = [
+                {**payload, "vendor_id": str(metadata[doc_id].vendor_id)
+                 if metadata[doc_id].vendor_id else None,
+                 "upload_id": (str(metadata[doc_id].upload_id)
+                               if metadata[doc_id].upload_id else None),
+                 "document_type": getattr(metadata[doc_id].document_type, "value",
+                                          metadata[doc_id].document_type),
+                 "filename": metadata[doc_id].filename}
+                for payload in passages
+                if (doc_id := str(payload.get("document_id") or "")) in metadata
+            ]
     except Exception as exc:
         logger.error(
             "mcp_document_search_failed",
@@ -253,7 +287,27 @@ async def _semantic_search(
             "document index is temporarily unavailable",
             retryable=True,
         ) from exc
-    return [_chunk_payload(payload, score=payload.get("score")) for payload in passages[:limit]]
+    async with async_session_context() as session:
+        pending = set((await session.scalars(select(DocumentIndexRequest.document_id).where(
+            DocumentIndexRequest.tenant_id == context.tenant_id,
+            DocumentIndexRequest.document_id.in_([item.id for item in eligible]),
+        ))).all())
+        indexed = set((await session.scalars(select(DocumentSearchIndexState.document_id).where(
+            DocumentSearchIndexState.tenant_id == context.tenant_id,
+            DocumentSearchIndexState.document_id.in_([item.id for item in eligible]),
+        ))).all())
+    rows = [_chunk_payload(payload, score=payload.get("score")) for payload in passages[:limit]]
+    if pending:
+        status = "index_pending"
+    elif degraded:
+        status = "degraded_search"
+    elif rows:
+        status = "matches_found"
+    elif any(item.id not in indexed for item in eligible):
+        status = "index_unverified"
+    else:
+        status = "no_supporting_evidence"
+    return SearchResults(rows, status)
 
 
 async def _document_row(
@@ -351,6 +405,7 @@ async def search_documents(context, arguments: dict[str, Any]) -> dict[str, Any]
     return {
         "chunks": chunks,
         "count": len(chunks),
+        "search_status": chunks.status,
         "as_of": datetime.now(UTC).isoformat(),
         "summary": (
             f"{len(chunks)} passages matched"
@@ -388,6 +443,7 @@ async def search_contracts(context, arguments: dict[str, Any]) -> dict[str, Any]
     return {
         "chunks": chunks,
         "count": len(chunks),
+        "search_status": chunks.status,
         "as_of": datetime.now(UTC).isoformat(),
         "summary": f"{len(chunks)} contract passages matched",
     }
@@ -409,6 +465,7 @@ async def search_invoices(context, arguments: dict[str, Any]) -> dict[str, Any]:
     return {
         "chunks": chunks,
         "count": len(chunks),
+        "search_status": chunks.status,
         "as_of": datetime.now(UTC).isoformat(),
         "summary": f"{len(chunks)} invoice passages matched",
     }
@@ -430,6 +487,7 @@ async def search_vendor_policies(context, arguments: dict[str, Any]) -> dict[str
     return {
         "chunks": chunks,
         "count": len(chunks),
+        "search_status": chunks.status,
         "as_of": datetime.now(UTC).isoformat(),
         "summary": f"{len(chunks)} policy passages matched",
     }
@@ -456,6 +514,7 @@ async def search_document_chunks(context, arguments: dict[str, Any]) -> dict[str
     return {
         "chunks": sliced,
         "count": len(sliced),
+        "search_status": chunks.status,
         "pagination": {"limit": int(arguments.get("limit") or 10), "offset": offset},
         "as_of": datetime.now(UTC).isoformat(),
         "summary": f"{len(sliced)} passages matched",

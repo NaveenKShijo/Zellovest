@@ -52,6 +52,16 @@ def make_celery(broker_url: str = "redis://localhost:6379/0") -> Celery:
         },
         task_default_queue=QUEUE_INGESTION,
         beat_schedule={
+            "dispatch-document-index-requests": {
+                "task": "zellovest.workers.tasks.document_index.dispatch_pending",
+                "schedule": 60.0,
+                "options": {"queue": QUEUE_DOCUMENTS},
+            },
+            "reconcile-document-index-daily": {
+                "task": "zellovest.workers.tasks.document_index.reconcile_index",
+                "schedule": 86400.0,
+                "options": {"queue": QUEUE_DOCUMENTS},
+            },
             "mark-expired-uploads": {
                 "task": "zellovest.workers.tasks.maintenance.mark_expired_uploads",
                 "schedule": 60.0,

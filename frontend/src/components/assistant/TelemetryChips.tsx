@@ -1,11 +1,12 @@
 'use client';
 
 import React from 'react';
-import { ToolCall } from '@/types/askAi';
+import { DataGap, ToolCall } from '@/types/askAi';
 
 interface TelemetryChipsProps {
   intent?: string | null;
   toolCalls?: ToolCall[];
+  dataGaps?: DataGap[];
   isStreaming?: boolean;
   streamingStage?: string | null;
   processingTimeMs?: number;
@@ -20,11 +21,27 @@ interface TelemetryChipsProps {
 export const TelemetryChips: React.FC<TelemetryChipsProps> = ({
   intent,
   toolCalls = [],
+  dataGaps = [],
   isStreaming,
   streamingStage,
   processingTimeMs,
 }) => {
   if (!intent && toolCalls.length === 0 && !isStreaming) return null;
+
+  const hasFailures = toolCalls.some((call) => !call.success);
+  const hasSuccessfulCalls = toolCalls.some((call) => call.success);
+  const isUnavailable = dataGaps.some((gap) => {
+    const transientCodes = ['timeout', 'unavailable', 'integration_unavailable', 'circuit_open'];
+    return gap.retryable || transientCodes.includes(gap.code);
+  });
+  let statusLabel = 'Completed';
+  if (hasFailures || isUnavailable) {
+    if (hasSuccessfulCalls) statusLabel = 'Partial result';
+    else if (isUnavailable) statusLabel = 'Source unavailable';
+    else statusLabel = 'Could not verify';
+  }
+  const statusColor = statusLabel === 'Completed' ? '#2e7d32' : '#8c5800';
+  const statusBackground = statusLabel === 'Completed' ? '#e8f5e9' : '#fff8e6';
 
   return (
     <div
@@ -64,7 +81,7 @@ export const TelemetryChips: React.FC<TelemetryChipsProps> = ({
               animation: 'pulse 1s infinite',
             }}
           />
-          <span>{streamingStage ? `Stage: ${streamingStage}` : 'Investigating…'}</span>
+          <span>{streamingStage === 'synthesizing' ? 'Preparing your answer…' : 'Reviewing records…'}</span>
         </span>
       ) : (
         <span
@@ -74,29 +91,13 @@ export const TelemetryChips: React.FC<TelemetryChipsProps> = ({
             gap: '4px',
             padding: '2px 7px',
             borderRadius: '999px',
-            backgroundColor: '#e8f5e9',
-            color: '#2e7d32',
+            backgroundColor: statusBackground,
+            color: statusColor,
             fontWeight: 750,
           }}
         >
-          <span>✓</span>
-          <span>Completed</span>
-        </span>
-      )}
-
-      {/* Intent Chip */}
-      {intent && (
-        <span
-          style={{
-            color: '#655e6e',
-            backgroundColor: '#fff',
-            padding: '2px 7px',
-            borderRadius: '5px',
-            border: '1px solid #e5dfe7',
-            fontWeight: 600,
-          }}
-        >
-          Intent: <strong>{intent.replace(/_/g, ' ')}</strong>
+          <span>{statusLabel === 'Completed' ? '✓' : '⚠'}</span>
+          <span>{statusLabel}</span>
         </span>
       )}
 
@@ -107,50 +108,6 @@ export const TelemetryChips: React.FC<TelemetryChipsProps> = ({
         </span>
       )}
 
-      {/* Tool Execution Chips */}
-      {toolCalls.length > 0 && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', width: '100%', marginTop: '4px', flexWrap: 'wrap' }}>
-          <span style={{ color: '#8c8594', fontSize: '10.5px', fontWeight: 650 }}>
-            MCP Tools:
-          </span>
-          {toolCalls.map((call, idx) => {
-            const isServer1 = call.server?.includes('mcp-1') || call.server?.includes('procurement');
-            const isServer2 = call.server?.includes('mcp-2') || call.server?.includes('document');
-            const isServer3 = call.server?.includes('mcp-3') || call.server?.includes('external');
-
-            let chipColor = '#5e5868';
-            let chipBg = '#f1ecf4';
-            if (isServer1) {
-              chipColor = '#1565c0';
-              chipBg = '#e3f2fd';
-            } else if (isServer2) {
-              chipColor = '#6a1b9a';
-              chipBg = '#f3e5f5';
-            } else if (isServer3) {
-              chipColor = '#c62828';
-              chipBg = '#ffebee';
-            }
-
-            return (
-              <span
-                key={`${call.tool}-${idx}`}
-                style={{
-                  fontSize: '10.5px',
-                  fontWeight: 650,
-                  fontFamily: 'Consolas, monospace',
-                  padding: '1px 6px',
-                  borderRadius: '4px',
-                  backgroundColor: chipBg,
-                  color: chipColor,
-                }}
-                title={`Server: ${call.server || 'MCP'} | Success: ${call.success}`}
-              >
-                {call.tool}
-              </span>
-            );
-          })}
-        </div>
-      )}
     </div>
   );
 };

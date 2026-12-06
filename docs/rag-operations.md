@@ -17,18 +17,42 @@ Legacy child payloads with embedded parents remain readable.
 Indexing publishes only after all parent and child batches have been staged.
 Failed staged batches stay invisible; older active points are removed after
 publication. A cleanup failure after publication can leave two visible
-generations until the worker retries. Per-document indexing holds a database
-row lock, and source retrieval checks that the document still exists for the
-tenant. Artifact cleanup retries failures. Monitor task failures and retry
-exhaustion: the asynchronous deletion fallback is not a durable outbox.
+generations until the worker retries. A PostgreSQL advisory lock serializes
+index jobs for each document. Before publication, the worker locks and checks
+the upload, artifact and document fingerprint so an older embedding job cannot
+overwrite a newer edit. Artifact cleanup retries failures.
 
-Search uses tenant, vendor, document and type constraints in both dense and
-sparse prefetches, Qdrant RRF, parent diversification, and an optional Voyage
+Migration 0028 adds a transactional, coalescing index outbox for document,
+extraction and vendor-name changes. Beat dispatches pending work every minute;
+failed dispatches and exhausted worker retries remain pending. Successful
+publication records its source fingerprint separately from upload completion.
+Daily reconciliation compares PostgreSQL fingerprints with the active Qdrant
+collection and queues missing or stale generations; orphans are reported but
+not automatically deleted. Existing documents are reconciled by that job, or
+an operator can run `reconcile_index` once after deployment. Monitor pending
+request age and worker failures. Deletion artifact cleanup has a separate
+cancellation workflow; the index outbox is not a deletion outbox.
+
+Search resolves tenant, vendor, document, date and type constraints in
+PostgreSQL before querying Qdrant by tenant and eligible document IDs. It
+rechecks scope after retrieval, so stale Qdrant metadata cannot hide or expose
+another vendor's documents. Search uses Qdrant RRF, parent diversification, and an optional Voyage
 reranker. Set `RAG_RERANK_MODEL` only when its extra provider calls and costs
 are approved. Search falls back to RRF if that call fails. `date_from` and
 `date_to` are inclusive **UTC dates added**, resolved from PostgreSQL within
 Document Knowledge MCP; they do not mean effective dates or renewal dates.
 Logs include tenant, counts, timing, and error class, not source passages.
+
+Ask AI records planning, execution, synthesis and persistence timings. Run
+`python benchmark_ask_ai.py reviewed-cases.json --url URL --repeats 2` with
+`ASK_AI_BENCHMARK_TOKEN` set to an authorized user token to exercise the actual
+Ask AI endpoint. Cases may include `expected_products`, `allowed_document_ids`
+and `expected_gap_codes`; benchmark output omits answer text. First-pass and
+repeat timings are labeled separately, since a first request is not necessarily
+cold. Product-name recall, scoped IDs and resolvable citations are mechanical
+signals only: have reviewers assess correctness, product completeness, citation
+support, amendment applicability and source navigation. Include renewal,
+historical, unavailable-data and recovery cases in the reviewed dataset.
 
 ## Staged rebuild and rollback
 

@@ -105,6 +105,7 @@ export function ProvenancePdfViewer({
     });
     const [numPages, setNumPages] = useState<number | null>(null);
     const [pageNumber, setPageNumber] = useState(1);
+    const [lastHighlightedPage, setLastHighlightedPage] = useState<number | null>(null);
     const [zoomIndex, setZoomIndex] = useState(1); // default 1.0
     const [pdfWidth, setPdfWidth] = useState<number | null>(null);
     const [pdfHeight, setPdfHeight] = useState<number | null>(null);
@@ -234,8 +235,9 @@ export function ProvenancePdfViewer({
     // Sync to the cited page when the citation changes (external deep-link).
     // Done during render (adjust-state-during-render pattern) rather than in
     // an effect, to avoid react-hooks/set-state-in-effect.
-    if (highlightedPage && highlightedPage !== pageNumber) {
-        setPageNumber(highlightedPage);
+    if (highlightedPage !== lastHighlightedPage) {
+        setLastHighlightedPage(highlightedPage);
+        if (highlightedPage) setPageNumber(highlightedPage);
     }
 
     if (!documentId) {

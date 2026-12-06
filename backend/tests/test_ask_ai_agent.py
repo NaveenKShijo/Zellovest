@@ -466,6 +466,10 @@ async def test_conversation_ownership_scope_and_interrupted_turns(monkeypatch) -
         "vendor_id": "adobe"
     }
     assert await store.context(
+        tenant_id=TENANT, user_id=owner, conversation_id=chat,
+        update={"document_id": "doc-1"},
+    ) == {"vendor_id": "adobe", "document_id": "doc-1"}
+    assert await store.context(
         tenant_id=TENANT, user_id=owner, conversation_id=chat, update={"vendor_id": None}
     ) == {"vendor_id": None}
     with pytest.raises(conversation_module.ConversationNotFound):
@@ -506,6 +510,13 @@ async def test_conversation_ownership_scope_and_interrupted_turns(monkeypatch) -
     assert len(pool.calls) == 1
     detail = await store.get_conversation(tenant_id=TENANT, user_id=owner, conversation_id=chat)
     assert detail.messages[-1].proposed_actions[0].executed is True
+    action_history = await store.history(
+        tenant_id=TENANT, user_id=owner, conversation_id=chat, limit=6,
+    )
+    recorded_action = next(item["actions"][0] for item in action_history if item.get("actions"))
+    assert recorded_action["status"] == "executed"
+    assert recorded_action["result"]["workflow_id"] == "w-1"
+    assert "idempotency_key" not in recorded_action["arguments"]
 
     class CapturingPlanner:
         """Capture the inputs to a subsequent follow-up turn."""
@@ -561,12 +572,28 @@ async def test_conversation_ownership_scope_and_interrupted_turns(monkeypatch) -
     await engine.dispose()
 
 
-def test_follow_up_fallback_asks_for_clarification() -> None:
-    """The fallback cannot silently run an unscoped search for a pronoun."""
+def test_follow_up_fallback_resolves_a_previous_vendor() -> None:
+    """The fallback uses the preceding subject and scopes document retrieval."""
     plan = AgentPlanner(enabled=False).plan(
         question="What about its price?",
         context={},
         history=[{"role": "user", "content": "Show me Adobe's contract"}],
+        registry=ToolRegistry("procurement_member"),
+    )
+    assert not plan.needs_clarification
+    lookup = next(step for step in plan.steps if step.tool == "get_vendor")
+    search = next(step for step in plan.steps if step.tool == "search_contracts")
+    assert lookup.arguments["vendor_name"] == "Adobe"
+    assert search.arguments["vendor_name"] == "Adobe"
+    assert "Adobe" in search.arguments["query"]
+
+
+def test_follow_up_fallback_asks_for_ambiguous_subject() -> None:
+    """An unresolved pronoun must not turn into an unscoped lookup."""
+    plan = AgentPlanner(enabled=False).plan(
+        question="What about its price?",
+        context={},
+        history=[{"role": "user", "content": "Compare Adobe and Salesforce"}],
         registry=ToolRegistry("procurement_member"),
     )
     assert plan.needs_clarification
@@ -593,4 +620,6 @@ def test_planner_receives_history_for_standalone_retrieval(monkeypatch) -> None:
         registry=ToolRegistry("procurement_member"),
     )
     assert seen["recent_history"] == history
-    assert plan.steps[0].arguments["query"] == "Adobe renewal notice period"
+    search = next(step for step in plan.steps if step.tool == "search_contracts")
+    assert search.arguments["query"] == "Adobe renewal notice period"
+    assert search.arguments["vendor_name"] == "Adobe"

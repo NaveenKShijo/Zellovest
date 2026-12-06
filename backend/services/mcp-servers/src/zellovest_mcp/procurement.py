@@ -19,7 +19,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from zellovest_shared.db.core import Department, Employee, Vendor
 from zellovest_shared.db.intelligence import (
@@ -318,14 +318,17 @@ async def _find_vendor(
 
     if vendor_name:
         normalized = vendor_name.strip()
-        exact = await session.scalar(
-            stmt.where(func.lower(Vendor.name) == normalized.lower()).limit(1)
-        )
-        if exact is not None:
-            return exact
-        candidates = (
-            await session.scalars(stmt.where(Vendor.name.ilike(f"%{normalized}%")).limit(2))
-        ).all()
+        exact = (await session.scalars(
+            stmt.where(func.lower(Vendor.name) == normalized.lower()).limit(2)
+        )).all()
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            raise invalid("vendor_name is ambiguous; supply vendor_id")
+        escaped = normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        candidates = (await session.scalars(
+            stmt.where(Vendor.name.ilike(f"%{escaped}%", escape="\\")).limit(2)
+        )).all()
         if len(candidates) == 1:
             return candidates[0]
         if len(candidates) > 1:
@@ -343,29 +346,26 @@ async def _find_vendor(
 
 
 async def _terms_for_contract(
-    session: AsyncSession, tenant_id: str, contract_id: uuid.UUID
+    session: AsyncSession, tenant_id: str, contract_id: uuid.UUID, *, as_of: date | None = None,
 ) -> list[ContractTermsVersion]:
-    """Return the current (highest-version) terms for every contract line."""
+    """Return terms effective on the requested date for each commercial line."""
+    as_of = as_of or datetime.now(UTC).date()
     rows = (
-        await session.scalars(
-            select(ContractTermsVersion)
+        await session.execute(
+            select(ContractTermsVersion, ContractVersion, Contract)
+            .join(ContractVersion, ContractVersion.id == ContractTermsVersion.contract_version_id)
+            .join(Contract, Contract.id == ContractTermsVersion.contract_id)
             .where(
                 ContractTermsVersion.tenant_id == tenant_id,
                 ContractTermsVersion.contract_id == contract_id,
+                ContractVersion.tenant_id == tenant_id,
+                Contract.tenant_id == tenant_id,
             )
             .order_by(ContractTermsVersion.line_no, ContractTermsVersion.version_no)
         )
     ).all()
-    return _latest_terms(rows)
-
-
-def _annual_contract_value(terms: Iterable[ContractTermsVersion]) -> Decimal:
-    """Sum line values using contracted quantity when available."""
-    total = _ZERO
-    for term in terms:
-        quantity = optional_decimal(term.qty_max) or optional_decimal(term.qty_min) or Decimal("1")
-        total += to_decimal(term.unit_price) * quantity
-    return total
+    return _latest_terms(term for term, version, contract in rows
+                         if term_effective_on(term, as_of, version=version, contract=contract))
 
 
 # ---------------------------------------------------------------------------
@@ -421,6 +421,38 @@ async def get_vendor(context, arguments: dict[str, Any]) -> dict[str, Any]:
         }
 
 
+@procurement.tool("list_vendor_contracts")
+async def list_vendor_contracts(context, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Discover a bounded page of agreements belonging to one tenant vendor."""
+    limit = int(arguments.get("limit") or 20)
+    offset = int(arguments.get("offset") or 0)
+    async with async_session_context() as session:
+        vendor = await _find_vendor(
+            session, context.tenant_id, vendor_id=arguments.get("vendor_id"),
+            vendor_name=arguments.get("vendor_name"),
+        )
+        scope = [Contract.tenant_id == context.tenant_id, Contract.vendor_id == vendor.id]
+        if arguments.get("document_id"):
+            document_id = _uuid(arguments["document_id"], "document_id")
+            amendment_source = exists(select(ContractVersion.id).where(
+                ContractVersion.tenant_id == context.tenant_id,
+                ContractVersion.contract_id == Contract.id,
+                ContractVersion.source_document_id == document_id,
+            ))
+            scope.append(or_(Contract.document_id == document_id, amendment_source))
+        total = int(await session.scalar(select(func.count(Contract.id)).where(*scope)) or 0)
+        rows = (await session.scalars(select(Contract).where(*scope).order_by(
+            Contract.start_date.desc(), Contract.id
+        ).offset(offset).limit(limit))).all()
+        return {
+            "vendor_id": str(vendor.id), "vendor_name": vendor.name,
+            "contracts": [_contract_json(row, vendor) for row in rows],
+            "total_matching": total, "offset": offset,
+            "next_offset": offset + len(rows) if offset + len(rows) < total else None,
+            "summary": f"{vendor.name}: {total} agreements on file",
+        }
+
+
 @procurement.tool("get_contract")
 async def get_contract(context, arguments: dict[str, Any]) -> dict[str, Any]:
     """Return a contract header, current terms, and amendment lineage."""
@@ -443,7 +475,20 @@ async def get_contract(context, arguments: dict[str, Any]) -> dict[str, Any]:
         if row is None:
             raise not_found("contract")
         contract, vendor = row
-        terms = await _terms_for_contract(session, context.tenant_id, contract.id)
+        source = await session.get(Document, contract.document_id) if contract.document_id else None
+        if source is not None and source.tenant_id != context.tenant_id:
+            source = None
+        try:
+            terms_as_of = (date.fromisoformat(arguments["as_of"]) if arguments.get("as_of")
+                           else datetime.now(UTC).date())
+        except (ValueError, TypeError) as exc:
+            raise invalid("as_of must be a valid ISO date") from exc
+        terms = await _terms_for_contract(
+            session, context.tenant_id, contract.id, as_of=terms_as_of,
+        )
+        offset = int(arguments.get("terms_offset") or 0)
+        limit = int(arguments.get("terms_limit") or 100)
+        page = terms[offset:offset + limit]
         versions: list[dict[str, Any]] = []
         if arguments.get("include_versions", True):
             version_rows = (
@@ -475,9 +520,20 @@ async def get_contract(context, arguments: dict[str, Any]) -> dict[str, Any]:
         return {
             "contract": {
                 **_contract_json(contract, vendor),
-                "current_annual_value": _money(_annual_contract_value(terms)),
+                # Quantity brackets and unit prices are not committed quantities;
+                # billing frequency and duration are not reliably represented.
+                "current_annual_value": None,
+                "commitment_available": False,
             },
-            "terms": [_term_json(term) for term in terms],
+            "terms": [_term_json(term) for term in page],
+            "source_document": {
+                "document_id": str(source.id),
+                "upload_id": str(source.upload_id) if source.upload_id else None,
+                "filename": source.filename,
+            } if source else None,
+            "terms_as_of": terms_as_of.isoformat(),
+            "terms_total": len(terms),
+            "terms_next_offset": offset + len(page) if offset + len(page) < len(terms) else None,
             "versions": versions,
             "as_of": datetime.now(UTC).isoformat(),
             "summary": (
@@ -891,7 +947,6 @@ async def find_renewals(context, arguments: dict[str, Any]) -> dict[str, Any]:
                 continue
 
             terms = await _terms_for_contract(session, context.tenant_id, contract.id)
-            annual_value = _annual_contract_value(terms)
             utilization = await _measured_utilization(
                 session, context.tenant_id, contract.vendor_id
             )
@@ -901,8 +956,9 @@ async def find_renewals(context, arguments: dict[str, Any]) -> dict[str, Any]:
                     "contract_number": contract.contract_number,
                     "vendor_id": str(contract.vendor_id),
                     "vendor_name": vendor.name if vendor else None,
-                    "annual_value": _money(annual_value),
-                    "currency": _currency(term.currency for term in terms),
+                    "annual_value": None,
+                    "commitment_available": False,
+                    "currency": _currency(term.currency for term in terms) if terms else None,
                     "renewal_date": renewal.isoformat(),
                     "days_until_renewal": days_until,
                     "badge": computed_badge,

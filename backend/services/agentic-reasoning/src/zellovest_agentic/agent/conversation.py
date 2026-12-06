@@ -67,6 +67,57 @@ def _owner_filter(user_id: str | uuid.UUID | None) -> Any:
     return AskAiConversation.user_id == owner
 
 
+def _history_actions(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return bounded action context, including recorded confirmation outcomes."""
+    actions: list[dict[str, Any]] = []
+    argument_fields = {
+        "title", "description", "vendor_id", "contract_id", "reference_type",
+        "reference_id", "action", "due_at", "notes", "requested_sections",
+        "to", "cc", "subject", "body", "remind_before_days", "parameters",
+    }
+    raw_actions = payload.get("proposed_actions")
+    if not isinstance(raw_actions, list):
+        return actions
+    for action in raw_actions[:3]:
+        if not isinstance(action, dict) or not isinstance(action.get("tool"), str):
+            continue
+        raw_arguments = action.get("arguments")
+        arguments = {}
+        if isinstance(raw_arguments, dict):
+            for key, value in raw_arguments.items():
+                if key in argument_fields and isinstance(value, str):
+                    arguments[key] = value[:1200 if key == "body" else 500]
+                elif key in {"to", "cc", "requested_sections"} and isinstance(value, list):
+                    arguments[key] = [item[:256] for item in value[:10] if isinstance(item, str)]
+                elif key == "remind_before_days" and isinstance(value, int):
+                    arguments[key] = value
+                elif key == "parameters" and isinstance(value, dict):
+                    forbidden = ("token", "secret", "password", "authorization", "idempotency")
+                    arguments[key] = {
+                        str(name)[:80]: item[:300] if isinstance(item, str) else item
+                        for name, item in list(value.items())[:10]
+                        if not any(word in str(name).lower() for word in forbidden)
+                        and isinstance(item, (str, int, float, bool))
+                    }
+        result = action.get("result")
+        recorded_result = {}
+        if isinstance(result, dict):
+            for key in ("status", "workflow_id"):
+                if isinstance(result.get(key), str):
+                    recorded_result[key] = result[key][:200]
+        status = "executed" if action.get("executed") is True else "proposed"
+        if status == "proposed" and action.get("error"):
+            status = "preview_failed"
+        actions.append({
+            "tool": action["tool"][:100],
+            "status": status,
+            "description": str(action.get("description") or "")[:500],
+            "arguments": arguments,
+            "result": recorded_result,
+        })
+    return actions
+
+
 class ConversationStore:
     """Tenant-scoped conversation reader/writer."""
 
@@ -142,7 +193,7 @@ class ConversationStore:
         self, *, tenant_id: str, user_id: str | uuid.UUID | None,
         conversation_id: uuid.UUID, update: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Load the last selected scope for an owned conversation."""
+        """Load and update the selected scope for an owned conversation."""
         if not self.enabled:
             return {}
         try:
@@ -155,7 +206,15 @@ class ConversationStore:
                 if row is None:
                     raise ConversationNotFound(str(conversation_id))
                 if update is not None:
-                    row.context = update
+                    scope = dict(row.context or {})
+                    if "vendor_id" in update and update["vendor_id"] != scope.get("vendor_id"):
+                        for key in (
+                            "document_id", "contract_id", "invoice_id", "po_id", "exception_id",
+                        ):
+                            if key not in update:
+                                scope.pop(key, None)
+                    scope.update(update)
+                    row.context = scope
                     await session.commit()
                 return dict(row.context or {})
         except ConversationNotFound:
@@ -200,8 +259,8 @@ class ConversationStore:
         conversation_id: uuid.UUID,
         limit: int,
         user_id: str | uuid.UUID | None = None,
-    ) -> list[dict[str, str]]:
-        """Return the most recent turns in chronological order."""
+    ) -> list[dict[str, Any]]:
+        """Return recent completed turns with bounded subject and action context."""
         if not self.enabled or limit <= 0:
             return []
         try:
@@ -228,12 +287,39 @@ class ConversationStore:
                 error_class=type(exc).__name__,
             )
             raise ConversationUnavailable("Could not load conversation history") from exc
-        return [
-            {"role": row.role, "content": row.content[:4000]}
-            for row in reversed(rows)
-            if row.content and (row.payload or {}).get("turn_status") not in ("pending", "failed")
-            and not (row.payload or {}).get("action")
-        ][-limit * 2:]
+        history: list[dict[str, Any]] = []
+        for row in reversed(rows):
+            payload = row.payload or {}
+            if (
+                not row.content
+                or payload.get("turn_status") in ("pending", "failed")
+                or payload.get("action")
+            ):
+                continue
+            entry: dict[str, Any] = {"role": row.role, "content": row.content[:2000]}
+            if row.role == "assistant":
+                memory = payload.get("conversation_memory")
+                if isinstance(memory, dict):
+                    entry["conversation_memory"] = {
+                        key: value[:256]
+                        for key, value in memory.items()
+                        if key in {
+                            "vendor_id", "vendor_name", "document_id",
+                            "reference_type", "reference_id", "topic",
+                        }
+                        and isinstance(value, str)
+                    }
+                pending = payload.get("pending_action")
+                if isinstance(pending, dict):
+                    entry["pending_action"] = {
+                        key: value[:256] for key, value in pending.items()
+                        if key in {"tool", "contract_id", "vendor_id"} and isinstance(value, str)
+                    }
+                actions = _history_actions(payload)
+                if actions:
+                    entry["actions"] = actions
+            history.append(entry)
+        return history[-limit * 2:]
 
     async def append_user(
         self,

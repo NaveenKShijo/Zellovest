@@ -14,6 +14,8 @@ tool and parameters, then invokes MCP-3 with that token.
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -27,7 +29,14 @@ from zellovest_shared.mcp_contracts import ToolContract
 
 from zellovest_agentic.agent.conversation import ConversationStore, ConversationUnavailable
 from zellovest_agentic.agent.executor import ExecutionResult, PlanExecutor
-from zellovest_agentic.agent.planner import AgentPlanner
+from zellovest_agentic.agent.planner import (
+    _extract_vendor_name,
+    _history_memory,
+    _is_broad_request,
+    AgentPlanner,
+    Plan,
+    PlanStep,
+)
 from zellovest_agentic.agent.synthesizer import AnswerSynthesizer, SynthesizedAnswer
 from zellovest_agentic.config import AgenticReasoningSettings
 from zellovest_agentic.mcp.client import McpHostError, McpIdentity
@@ -56,6 +65,84 @@ async def _emit(emit: EmitFn | None, event: dict[str, Any]) -> None:
         await emit(event)
     except Exception as exc:
         logger.debug("ask_ai_stream_emit_failed", error_class=type(exc).__name__)
+
+
+def _conversation_memory(plan: Plan, execution: ExecutionResult) -> dict[str, str]:
+    """Preserve the active subject and prefer a tenant-resolved vendor reference."""
+    planned = plan.extra.get("conversation_memory")
+    memory = {
+        key: value[:256]
+        for key, value in (planned.items() if isinstance(planned, dict) else [])
+        if key in {
+            "vendor_id", "vendor_name", "document_id", "reference_type", "reference_id", "topic",
+        }
+        and isinstance(value, str) and value
+    }
+    if plan.extra.get("multi_subject"):
+        return {"topic": memory["topic"]} if memory.get("topic") else {}
+    resolved_vendors: dict[str, str] = {}
+    for outcome in execution.outcomes:
+        if outcome.tool != "get_vendor" or not outcome.success or not outcome.data:
+            continue
+        vendor = outcome.data.get("vendor")
+        if not isinstance(vendor, dict):
+            continue
+        if isinstance(vendor.get("id"), str) and vendor["id"]:
+            resolved_vendors[vendor["id"][:256]] = str(vendor.get("name") or "")[:256]
+    if len(resolved_vendors) == 1:
+        vendor_id, vendor_name = next(iter(resolved_vendors.items()))
+        memory["vendor_id"] = vendor_id
+        if vendor_name:
+            memory["vendor_name"] = vendor_name
+    elif len(resolved_vendors) > 1:
+        return {}
+    references: dict[tuple[str, str], tuple[dict[str, Any], Any]] = {}
+    scoped_vendor = memory.get("vendor_id")
+    reference_tools = {
+        "get_contract": ("contract", "contract"),
+        "get_invoice": ("invoice", "invoice"),
+        "get_purchase_order": ("purchase_order", "purchase_order"),
+        "get_reconciliation_exception": ("exception", "exception"),
+    }
+    for outcome in execution.outcomes:
+        if not outcome.success or not outcome.data or outcome.tool not in reference_tools:
+            continue
+        reference_type, result_key = reference_tools[outcome.tool]
+        record = outcome.data.get(result_key)
+        if not isinstance(record, dict) or not isinstance(record.get("id"), str):
+            continue
+        owner = record.get("vendor_id")
+        if not owner and reference_type == "exception":
+            invoice = outcome.data.get("invoice")
+            owner = invoice.get("vendor_id") if isinstance(invoice, dict) else None
+        if owner and scoped_vendor and owner != scoped_vendor:
+            continue
+        references[(reference_type, record["id"])] = (record, owner)
+    if len(references) == 1:
+        (reference_type, reference_id), (record, owner) = next(iter(references.items()))
+        if (memory.get("reference_type"), memory.get("reference_id")) != (
+            reference_type, reference_id,
+        ):
+            memory.pop("document_id", None)
+        memory.update(reference_type=reference_type, reference_id=reference_id[:256])
+        if isinstance(owner, str) and owner:
+            memory.setdefault("vendor_id", owner[:256])
+        if isinstance(record.get("vendor_name"), str) and record["vendor_name"]:
+            memory.setdefault("vendor_name", record["vendor_name"][:256])
+        if isinstance(record.get("document_id"), str) and record["document_id"]:
+            memory["document_id"] = record["document_id"][:256]
+    elif len(references) > 1:
+        memory.pop("reference_type", None)
+        memory.pop("reference_id", None)
+    document_ids = {
+        item.document_id for item in execution.evidence
+        if item.kind == "document" and item.document_id
+    }
+    if len(document_ids) == 1 and not memory.get("reference_id"):
+        memory["document_id"] = next(iter(document_ids))[:256]
+    elif len(document_ids) > 1 and not memory.get("reference_id"):
+        memory.pop("document_id", None)
+    return memory
 
 
 @dataclass
@@ -108,6 +195,136 @@ class AskAIAgent:
         )
         self.executor = PlanExecutor(pool)
 
+    async def _recover_contract_evidence(
+        self, *, question: str, plan: Plan, execution: ExecutionResult, identity: McpIdentity,
+    ) -> None:
+        """Discover and fetch a bounded set of agreements for contract questions."""
+        if any(step.tool == "get_contract" for step in plan.steps):
+            await self._complete_contract_pages(plan, execution, identity)
+            return
+        if (plan.needs_clarification or plan.extra.get("multi_subject")
+                or not (any(step.tool == "search_contracts" for step in plan.steps)
+                        or re.search(r"\b(contract|agreement|amendment|pricing|contracted)\w*\b",
+                                     question, re.IGNORECASE))):
+            return
+        vendors = {
+            str(vendor["id"])
+            for outcome in execution.outcomes
+            if outcome.tool == "get_vendor" and outcome.success
+            and isinstance((outcome.data or {}).get("vendor"), dict)
+            and (vendor := (outcome.data or {})["vendor"]).get("id")
+        }
+        if len(vendors) != 1:
+            return
+        vendor_id = next(iter(vendors))
+        document_ids = {str(step.arguments["document_id"]) for step in plan.steps
+                        if step.arguments.get("document_id")}
+        if len(document_ids) > 1:
+            return
+        remaining_calls = max(0, getattr(self.settings, "agent_max_tool_calls", 8)
+                              - len(execution.tool_calls))
+        if remaining_calls < 2:
+            execution.data_gaps.append(DataGap(
+                tool="get_contract", code="partial_results",
+                message="Agreement details could not be checked in this answer.",
+            ))
+            return
+        registry = self.pool.registry_for(identity.role)
+        if not registry.get("list_vendor_contracts") or not registry.get("get_contract"):
+            return
+
+        async def run(steps: tuple[PlanStep, ...]) -> ExecutionResult:
+            """Run recovery calls through the same scope and risk checks as the plan."""
+            return await self.executor.execute(
+                Plan(intent=plan.intent, steps=steps, extra={"scope_vendor_id": vendor_id}),
+                identity, auto_execute_actions=False,
+            )
+
+        def merge(other: ExecutionResult) -> None:
+            """Assign unique evidence references when merging a recovery round."""
+            for item in other.evidence:
+                item.evidence_id = f"ev-{len(execution.evidence)}"
+                execution.evidence.append(item)
+            execution.outcomes.extend(other.outcomes)
+            execution.tool_calls.extend(other.tool_calls)
+            execution.data_gaps.extend(other.data_gaps)
+
+        discovery_args: dict[str, Any] = {
+            "vendor_id": vendor_id, "limit": min(5, remaining_calls - 1),
+        }
+        if document_ids:
+            discovery_args["document_id"] = next(iter(document_ids))
+        discovered = await run((PlanStep(
+            "list_vendor_contracts", discovery_args,
+            "Find the vendor's agreements",),))
+        merge(discovered)
+        outcome = next((item for item in discovered.outcomes if item.success), None)
+        if outcome is None:
+            return
+        data = outcome.data or {}
+        if data.get("next_offset") is not None:
+            execution.data_gaps.append(DataGap(
+                tool="list_vendor_contracts", code="partial_results",
+                message="There are more agreements on file than could be checked in this answer.",
+            ))
+        records = data.get("contracts") if isinstance(data.get("contracts"), list) else []
+        date_match = re.search(r"\b\d{4}-\d{2}-\d{2}\b", question)
+        steps = []
+        for record in records[:min(5, remaining_calls - 1)]:
+            if not isinstance(record, dict) or not record.get("id"):
+                continue
+            args: dict[str, Any] = {"contract_id": str(record["id"]), "terms_limit": 100}
+            if date_match:
+                args["as_of"] = date_match.group()
+            steps.append(PlanStep("get_contract", args, "Fetch the agreement and its terms"))
+        # Independent agreement reads can run together once vendor scope is known.
+        fetched_results = await asyncio.gather(*(run((step,)) for step in steps))
+        for fetched in fetched_results:
+            merge(fetched)
+        await self._complete_contract_pages(plan, execution, identity)
+
+    async def _complete_contract_pages(
+        self, plan: Plan, execution: ExecutionResult, identity: McpIdentity,
+    ) -> None:
+        """Fetch remaining term pages within the request's read-call budget."""
+        calls_left = max(0, getattr(self.settings, "agent_max_tool_calls", 8)
+                         - len(execution.tool_calls))
+        outcomes = [item for item in execution.outcomes
+                    if item.tool == "get_contract" and item.success and isinstance(item.data, dict)]
+        calls = [item for item in execution.tool_calls if item.tool == "get_contract" and item.success]
+        evidence_items = [item for item in execution.evidence if item.tool == "get_contract"]
+        for outcome, call, evidence in zip(outcomes, calls, evidence_items):
+            data = outcome.data or {}
+            contract = data.get("contract") if isinstance(data.get("contract"), dict) else {}
+            while data.get("terms_next_offset") is not None and calls_left > 0:
+                offset = data["terms_next_offset"]
+                args = {**call.arguments, "terms_offset": offset}
+                page = await self.executor.execute(
+                    Plan(intent=plan.intent, steps=(PlanStep(
+                        "get_contract", args, "Fetch more agreement terms",
+                    ),), extra={"scope_vendor_id": contract.get("vendor_id")}),
+                    identity, auto_execute_actions=False,
+                )
+                calls_left -= 1
+                execution.tool_calls.extend(page.tool_calls)
+                execution.data_gaps.extend(page.data_gaps)
+                page_outcome = next((item for item in page.outcomes if item.success), None)
+                if page_outcome is None or not isinstance(page_outcome.data, dict):
+                    break
+                page_data = page_outcome.data
+                if not isinstance(page_data.get("terms"), list):
+                    break
+                data.setdefault("terms", []).extend(page_data["terms"])
+                data["terms_next_offset"] = page_data.get("terms_next_offset")
+                if data["terms_next_offset"] == offset:
+                    break
+            evidence.source_context = json.dumps(data, default=str, ensure_ascii=False)
+            if data.get("terms_next_offset") is not None:
+                execution.data_gaps.append(DataGap(
+                    tool="get_contract", code="partial_results",
+                    message="Some agreement terms could not be included in this answer.",
+                ))
+
     async def answer(
         self,
         *,
@@ -137,12 +354,18 @@ class AskAIAgent:
             ConversationNotFound: When an explicit conversation id is unknown.
         """
         started = time.perf_counter()
+        stage_timings: dict[str, int] = {}
         trace_id = uuid.uuid4().hex
+        context_update = dict(context) if context is not None else None
+        reset_subject = bool(context_update and context_update.pop("reset_subject", False))
+        if reset_subject and context_update is not None:
+            for key in ("document_id", "contract_id", "invoice_id", "po_id", "exception_id"):
+                context_update.setdefault(key, None)
         conversation_uuid = await self.store.resolve(
             tenant_id=identity.tenant_id,
             user_id=user_id,
             conversation_id=conversation_id,
-            context=context,
+            context=context_update,
             question=question,
         )
         async with self.store.turn_lock(
@@ -150,9 +373,11 @@ class AskAIAgent:
         ):
             stored_context = await self.store.context(
                 tenant_id=identity.tenant_id, user_id=user_id,
-                conversation_id=conversation_uuid, update=context,
+                conversation_id=conversation_uuid, update=context_update,
             )
-            effective_context = context if context is not None else stored_context
+            effective_context = dict(stored_context)
+            if reset_subject:
+                effective_context["_reset_subject"] = True
             await _emit(
                 emit,
                 {
@@ -167,6 +392,30 @@ class AskAIAgent:
                 user_id=user_id,
                 limit=self.settings.agent_history_turns,
             )
+            previous_memory = _history_memory(history)
+            named_vendor = _extract_vendor_name(question)
+            subject_changed = (
+                bool(named_vendor)
+                and named_vendor.casefold() != previous_memory.get("vendor_name", "").casefold()
+            )
+            if not stored_context.get("vendor_id") and (
+                _is_broad_request(question) or subject_changed
+            ):
+                clear_scope = {
+                    key: None
+                    for key in (
+                        "document_id", "contract_id", "invoice_id", "po_id", "exception_id",
+                    )
+                    if stored_context.get(key) and key not in (context_update or {})
+                }
+                if clear_scope:
+                    stored_context = await self.store.context(
+                        tenant_id=identity.tenant_id, user_id=user_id,
+                        conversation_id=conversation_uuid, update=clear_scope,
+                    )
+                    effective_context = dict(stored_context)
+                    if reset_subject:
+                        effective_context["_reset_subject"] = True
             user_message_id = await self.store.append_user(
                 tenant_id=identity.tenant_id,
                 conversation_id=conversation_uuid,
@@ -176,6 +425,8 @@ class AskAIAgent:
             )
 
             registry = self.pool.registry_for(identity.role)
+            stage_started = time.perf_counter()
+            stage_timings["conversation_ms"] = int((stage_started - started) * 1000)
             with trace_span(
                 "ask_ai.plan",
                 {
@@ -200,6 +451,7 @@ class AskAIAgent:
                             "tools": [step.tool for step in plan.steps],
                         }
                     )
+            stage_timings["planning_ms"] = int((time.perf_counter() - stage_started) * 1000)
             await _emit(
                 emit,
                 {
@@ -211,6 +463,7 @@ class AskAIAgent:
                 },
             )
 
+            stage_started = time.perf_counter()
             with trace_span(
                 "ask_ai.execute",
                 {
@@ -226,6 +479,19 @@ class AskAIAgent:
                         identity,
                         auto_execute_actions=auto_execute_actions,
                     )
+                    try:
+                        await self._recover_contract_evidence(
+                            question=question, plan=plan, execution=execution, identity=identity,
+                        )
+                    except Exception as recovery_error:
+                        logger.warning(
+                            "ask_ai_contract_recovery_failed", tenant_id=identity.tenant_id,
+                            error_class=type(recovery_error).__name__,
+                        )
+                        execution.data_gaps.append(DataGap(
+                            code="unavailable", tool="get_contract", retryable=True,
+                            message="Agreement details are temporarily unavailable. Please retry.",
+                        ))
                 except Exception as exc:
                     logger.exception(
                         "ask_ai_execution_failed",
@@ -249,6 +515,7 @@ class AskAIAgent:
                             "actions": len(execution.proposed_actions),
                         }
                     )
+            stage_timings["execution_ms"] = int((time.perf_counter() - stage_started) * 1000)
             for call in execution.tool_calls:
                 await _emit(
                     emit,
@@ -274,6 +541,7 @@ class AskAIAgent:
                 )
             await _emit(emit, {"type": "status", "stage": "synthesizing"})
 
+            stage_started = time.perf_counter()
             with trace_span(
                 "ask_ai.synthesize",
                 {
@@ -297,6 +565,7 @@ class AskAIAgent:
                             "confidence": synthesis.confidence,
                         }
                     )
+            stage_timings["synthesis_ms"] = int((time.perf_counter() - stage_started) * 1000)
             await _emit(emit, {"type": "token", "content": synthesis.answer})
             if execution.data_gaps:
                 await _emit(
@@ -324,15 +593,25 @@ class AskAIAgent:
                 trace_id=trace_id,
                 synthesis_source=synthesis.source,
             )
+            payload = self._payload(answer)
+            payload["conversation_memory"] = _conversation_memory(plan, execution)
+            pending = plan.extra.get("pending_action")
+            if isinstance(pending, dict):
+                payload["pending_action"] = {
+                    key: value[:256] for key, value in pending.items()
+                    if key in {"tool", "contract_id", "vendor_id"} and isinstance(value, str)
+                }
+            stage_started = time.perf_counter()
             await self.store.append_assistant(
                 tenant_id=identity.tenant_id,
                 conversation_id=conversation_uuid,
                 user_id=user_id,
                 content=answer.answer,
                 correlation_id=identity.correlation_id,
-                payload=self._payload(answer),
+                payload=payload,
                 user_message_id=user_message_id,
             )
+            stage_timings["persistence_ms"] = int((time.perf_counter() - stage_started) * 1000)
             logger.info(
                 "ask_ai_answered",
                 tenant_id=identity.tenant_id,
@@ -346,6 +625,8 @@ class AskAIAgent:
                 gap_count=len(execution.data_gaps),
                 proposed_actions=len(execution.proposed_actions),
                 processing_time_ms=processing_time_ms,
+                total_elapsed_ms=int((time.perf_counter() - started) * 1000),
+                stage_timings_ms=stage_timings,
             )
             return answer
 

@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import httpx
+
 from zellovest_shared.logging_conf import get_logger
 
 logger = get_logger(__name__)
@@ -50,6 +52,8 @@ def complete_json(
                 system,
                 json.dumps(payload, ensure_ascii=False, default=str),
                 temperature=temperature,
+                max_tokens=1600 if system.startswith("You are the planning component") else 3000,
+                timeout_seconds=15 if system.startswith("You are the planning component") else 35,
             )
             return _json_object(text)
         except Exception as exc:
@@ -59,6 +63,11 @@ def complete_json(
                 attempt=attempt,
                 error_class=type(exc).__name__,
             )
+            # Repeating a connection failure only adds another provider
+            # connection timeout; it cannot repair invalid endpoint/network
+            # configuration. Keep retries for response and JSON failures.
+            if isinstance(exc, (httpx.ConnectError, httpx.TimeoutException)):
+                break
     raise AgentLLMError(
         "the reasoning model is unavailable or returned invalid JSON"
     ) from last_error
