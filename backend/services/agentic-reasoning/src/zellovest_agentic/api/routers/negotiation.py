@@ -32,6 +32,7 @@ from zellovest_shared.db.intelligence import (
     MLModelMetric,
     ReconciliationException,
     SeatForecast,
+    SyntheticProductForecast,
     Workflow,
     WorkflowStatus,
     WorkflowType,
@@ -87,6 +88,101 @@ def _forecast_queue(request: Request) -> Any:
 
     redis_url = request.app.state.settings.redis_url
     return Celery("seat_forecast_api", broker=redis_url, backend=redis_url)
+
+
+@router.post("/synthetic-seat-forecasts", status_code=202)
+async def start_synthetic_forecasts(
+    request: Request,
+    contract_id: uuid.UUID | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, str]:
+    """Queue demo inference for upcoming lines or one owned contract."""
+    tenant_id = normalize_tenant_id(current_user.tenant_id)
+    if contract_id:
+        owned = await session.scalar(select(Contract.id).where(
+            Contract.id == contract_id, Contract.tenant_id == tenant_id,
+            Contract.status == ContractStatus.ACTIVE,
+        ))
+        if owned is None:
+            raise HTTPException(status_code=404, detail="Contract not found")
+    client = getattr(request.app.state, "redis", None)
+    if client is None:
+        raise HTTPException(status_code=503, detail="Forecast queue is unavailable")
+    task_id = str(uuid.uuid4())
+    key = f"seat-forecast-refresh:{task_id}"
+    try:
+        client.setex(key, 86400, tenant_id)
+        _forecast_queue(request).send_task(
+            "zellovest.workers.tasks.forecasting.synthetic_products",
+            kwargs={"tenant_id": tenant_id, "contract_id": str(contract_id) if contract_id else None},
+            task_id=task_id, queue="analytics_tasks",
+        )
+    except Exception as exc:
+        try:
+            client.delete(key)
+        except Exception:
+            logger.warning("synthetic_forecast_cleanup_failed", task_id=task_id)
+        logger.exception("synthetic_forecast_enqueue_failed", tenant_id=tenant_id)
+        raise HTTPException(status_code=503, detail="Unable to queue demo forecast") from exc
+    logger.info("synthetic_forecast_queued", tenant_id=tenant_id, task_id=task_id)
+    return {"task_id": task_id, "status": "queued"}
+
+
+@router.get("/synthetic-seat-forecasts")
+async def list_synthetic_forecasts(
+    contract_id: uuid.UUID | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> list[dict[str, Any]]:
+    """Return current product lines and their saved demo forecasts."""
+    tenant_id = normalize_tenant_id(current_user.tenant_id)
+    today = datetime.now(UTC).date()
+    renewal = func.coalesce(Contract.renewal_date, Contract.end_date)
+    statement = (
+        select(Contract, Vendor, ContractTermsVersion, SyntheticProductForecast)
+        .join(Vendor, (Vendor.id == Contract.vendor_id) & (Vendor.tenant_id == Contract.tenant_id))
+        .join(ContractTermsVersion, (ContractTermsVersion.contract_id == Contract.id)
+              & (ContractTermsVersion.tenant_id == Contract.tenant_id))
+        .outerjoin(SyntheticProductForecast,
+                   (SyntheticProductForecast.contract_line_id == ContractTermsVersion.contract_line_id)
+                   & (SyntheticProductForecast.tenant_id == Contract.tenant_id)
+                   & (SyntheticProductForecast.contract_term_id == ContractTermsVersion.id)
+                   & (SyntheticProductForecast.renewal_date == renewal))
+        .where(Contract.tenant_id == tenant_id, Contract.status == ContractStatus.ACTIVE,
+               Contract.start_date <= today, renewal >= today,
+               ContractTermsVersion.effective_from <= today,
+               or_(ContractTermsVersion.effective_to.is_(None), ContractTermsVersion.effective_to >= today))
+        .order_by(renewal, Vendor.name, ContractTermsVersion.line_no)
+    )
+    if contract_id:
+        statement = statement.where(Contract.id == contract_id)
+    else:
+        statement = statement.where(renewal <= today + timedelta(days=120))
+    try:
+        result = await session.execute(statement)
+        return [{
+            "contract_id": str(contract.id), "contract_number": contract.contract_number,
+            "contract_line_id": str(term.contract_line_id), "vendor_name": vendor.name,
+            "product_name": term.description or term.product_code or "Unnamed contract line",
+            "renewal_date": (contract.renewal_date or contract.end_date).isoformat(),
+            "days_until_renewal": ((contract.renewal_date or contract.end_date) - today).days,
+            "forecast": ({"current_seats": forecast.current_seats,
+                          "recommended_seats": forecast.recommended_seats,
+                          "forecast_date": forecast.forecast_date.isoformat(),
+                          "model_version": forecast.model_version,
+                          "horizon_days": forecast.horizon_days} if forecast else None),
+        } for contract, vendor, term, forecast in result.all()]
+    except Exception as exc:
+        logger.exception("synthetic_forecast_list_failed", tenant_id=tenant_id)
+        original = getattr(exc, "orig", None)
+        if (getattr(original, "sqlstate", None) == "42P01"
+                and "synthetic_product_forecasts" in str(original)):
+            raise HTTPException(
+                status_code=503,
+                detail="The forecast database table is missing. Apply the database migrations.",
+            ) from exc
+        raise HTTPException(status_code=503, detail="Unable to load demo forecasts") from exc
 
 
 @router.post("/seat-forecasts/refresh", status_code=202)
@@ -150,6 +246,8 @@ async def seat_forecast_refresh_status(
                 message = "Required Okta usage or contract feeds are missing."
             elif "TENANT_ID must match" in error:
                 message = "The forecasting tenant is not configured for this organization."
+            elif "synthetic_product_forecasts" in error and "does not exist" in error:
+                message = "The forecast database table is missing. Apply the database migrations."
             else:
                 message = "Forecast refresh failed. Check the analytics worker logs."
             return {"status": "failed", "message": message}

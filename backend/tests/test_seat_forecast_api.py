@@ -12,7 +12,11 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from zellovest_agentic.api.deps import get_current_user, get_db_session
-from zellovest_agentic.api.routers.negotiation import list_seat_forecasts, router
+from zellovest_agentic.api.routers.negotiation import (
+    list_seat_forecasts,
+    list_synthetic_forecasts,
+    router,
+)
 from zellovest_shared.db.core import Vendor
 from zellovest_shared.db.intelligence import SeatForecast
 
@@ -50,6 +54,25 @@ async def test_forecast_database_error_is_reported():
     with pytest.raises(HTTPException) as error:
         await list_seat_forecasts(SimpleNamespace(tenant_id="tenant-one"), session)
     assert error.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_missing_synthetic_forecast_table_reports_migration():
+    """An unapplied forecast migration produces an actionable loading error."""
+    class MissingTable(Exception):
+        """Represent the PostgreSQL undefined-table error."""
+
+        sqlstate = "42P01"
+
+    error = RuntimeError("query failed")
+    error.orig = MissingTable('relation "synthetic_product_forecasts" does not exist')
+    session = SimpleNamespace(execute=AsyncMock(side_effect=error))
+    with pytest.raises(HTTPException) as raised:
+        await list_synthetic_forecasts(
+            contract_id=None, current_user=SimpleNamespace(tenant_id="tenant-one"), session=session,
+        )
+    assert raised.value.status_code == 503
+    assert "migrations" in raised.value.detail
 
 
 @pytest.fixture

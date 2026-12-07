@@ -2,6 +2,31 @@
 
 ## Seat forecasting
 
+### Synthetic product forecast demo
+
+The License forecasting page can calculate simulated forecasts for current contract
+lines with renewals in the next 120 days. On the Renewals page an individual later
+contract can also be calculated. Each calculation uses a reproducible synthetic
+scenario with approximately 100 employees per contract line, generated assignments,
+login history, pricing and penalty assumptions. These are illustrative data, not
+observed employee or license counts. Results are stored separately in
+`synthetic_product_forecasts` and keyed to the current contract line and term.
+Run Alembic migration `0030_synthetic_product_forecasts` before enabling this flow.
+
+The analytics worker and Redis must be running. A trained model and its metadata
+must be published under `models/latest/` in `GCS_ML_BUCKET`, or in `GCS_ML_SYNTH`
+when `SEAT_SYNTHETIC_MODE=true`. Inference uses the existing model loader and
+commitment optimizer; it does not require an Okta connection or BigQuery feature
+refresh. Model horizons above 120 days are extrapolations and are labeled in the UI.
+Every current contract term is included; review extracted line descriptions and
+confirm which lines represent seat-based licenses. The simulated price and
+penalty assumptions are not extracted contract terms.
+
+The tenant-scoped inventory command
+`python -m zellovest_workers.ml.forecast_contract_inventory --tenant-id <tenant>` lists
+current lines without creating employees, assignments, or forecasts. Configure
+the application database connection before running it.
+
 The PRD's deterministic/ML split is implemented under `zellovest_workers.ml`. Training data is
 generated from statistical priors, with an assumed bootstrap bundle until public source datasets
 are extracted. Synthetic holdout metrics do not establish customer accuracy.

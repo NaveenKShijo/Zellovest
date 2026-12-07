@@ -20,6 +20,7 @@ import uuid
 from datetime import date, datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Date,
     DateTime,
@@ -437,6 +438,39 @@ class MaverickAlert(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class SyntheticProductForecast(Base):
+    """Most recent simulated forecast for one tenant-owned contract line."""
+
+    __tablename__ = "synthetic_product_forecasts"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "contract_line_id", name="uq_synthetic_forecast_line"),
+        Index("ix_synthetic_forecast_tenant_contract", "tenant_id", "contract_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    contract_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("contracts.id", ondelete="CASCADE"), nullable=False
+    )
+    contract_line_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("contract_lines.id", ondelete="CASCADE"), nullable=False
+    )
+    contract_term_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("contract_terms_versioned.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    renewal_date: Mapped[date] = mapped_column(Date, nullable=False)
+    forecast_date: Mapped[date] = mapped_column(Date, nullable=False)
+    horizon_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    current_seats: Mapped[int] = mapped_column(Integer, nullable=False)
+    recommended_seats: Mapped[int] = mapped_column(Integer, nullable=False)
+    model_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    scenario_seed: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
 

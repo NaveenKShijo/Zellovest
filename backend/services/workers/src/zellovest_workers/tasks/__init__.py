@@ -18,6 +18,7 @@ from zellovest_workers.tasks import (
     ml_ops,
     renewal_reminders,
     seat_forecasting,
+    synthetic_product_forecasting,
     zombie_license,
 )
 
@@ -36,5 +37,6 @@ __all__ = [
     "ml_ops",
     "renewal_reminders",
     "seat_forecasting",
+    "synthetic_product_forecasting",
     "zombie_license",
 ]

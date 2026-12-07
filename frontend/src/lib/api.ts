@@ -53,6 +53,17 @@ import {
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE || '/api';
 
+export interface SyntheticForecastLine {
+  contract_id: string;
+  contract_number: string;
+  contract_line_id: string;
+  vendor_name: string;
+  product_name: string;
+  renewal_date: string;
+  days_until_renewal: number;
+  forecast: { current_seats: number; recommended_seats: number; forecast_date: string; model_version: string; horizon_days: number } | null;
+}
+
 /**
  * Extract a human-readable message from a failed API response.
  *
@@ -312,6 +323,8 @@ export function useApi() {
         }),
     },
     negotiation: {
+      syntheticForecasts: (contractId?: string) => request<SyntheticForecastLine[]>(`/agentic/negotiation/synthetic-seat-forecasts${contractId ? `?contract_id=${encodeURIComponent(contractId)}` : ''}`),
+      startSyntheticForecasts: (contractId?: string) => request<{ task_id: string; status: string }>(`/agentic/negotiation/synthetic-seat-forecasts${contractId ? `?contract_id=${encodeURIComponent(contractId)}` : ''}`, { method: 'POST' }),
       seatForecasts: () => request<PersistedSeatForecast[]>('/agentic/negotiation/seat-forecasts'),
       refreshSeatForecasts: () => request<{ task_id: string; status: string }>('/agentic/negotiation/seat-forecasts/refresh', { method: 'POST' }),
       seatForecastRefreshStatus: (taskId: string) => request<{ status: string; stage?: string; message?: string; forecasts_written?: number }>(`/agentic/negotiation/seat-forecasts/refresh/${encodeURIComponent(taskId)}`),

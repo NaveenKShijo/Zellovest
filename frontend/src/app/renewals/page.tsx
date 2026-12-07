@@ -8,6 +8,7 @@ import { RenewalTimelineFilter } from '@/components/renewals/RenewalTimelineFilt
 import { RenewalTimelineCard } from '@/components/renewals/RenewalTimelineCard';
 import { priorityForRenewal } from '@/lib/renewalPriority';
 import { RenewalLeverageModal } from '@/components/renewals/RenewalLeverageModal';
+import { SyntheticProductForecasts } from '@/components/forecasting/SyntheticProductForecasts';
 import { useAuth } from '@/contexts/AuthContext';
 import { useApi } from '@/lib/api';
 import {
@@ -48,6 +49,7 @@ export default function RenewalsPage() {
   const [selectedRenewal, setSelectedRenewal] = useState<UpcomingRenewal | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
+  const [forecastContract, setForecastContract] = useState<string | null>(null);
   const requestIdRef = useRef(0);
 
   // Fetch renewals data through SWR cache
@@ -267,6 +269,12 @@ export default function RenewalsPage() {
               onOpenDossier={handleOpenDossier}
               onLaunchAgent={handleLaunchRenewalAgent}
             />
+            {r.daysUntilRenewal > 120 && <div>
+              <button type="button" onClick={() => setForecastContract(forecastContract === r.contractId ? null : r.contractId)} style={{ padding: '8px 12px', color: 'var(--color-brand)', fontWeight: 700 }}>
+                {forecastContract === r.contractId ? 'Close demo forecast' : 'Forecast seats for this contract'}
+              </button>
+              {forecastContract === r.contractId && <SyntheticProductForecasts key={r.contractId} contractId={r.contractId} />}
+            </div>}
             </React.Fragment>
           ))
         )}
