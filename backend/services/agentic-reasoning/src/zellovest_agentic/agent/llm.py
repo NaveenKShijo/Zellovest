@@ -62,11 +62,17 @@ def complete_json(
                 "agent_llm_json_failed",
                 attempt=attempt,
                 error_class=type(exc).__name__,
+                http_status=exc.response.status_code if isinstance(exc, httpx.HTTPStatusError)
+                else None,
             )
             # Repeating a connection failure only adds another provider
             # connection timeout; it cannot repair invalid endpoint/network
             # configuration. Keep retries for response and JSON failures.
             if isinstance(exc, (httpx.ConnectError, httpx.TimeoutException)):
+                break
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {
+                400, 401, 403, 404, 422,
+            }:
                 break
     raise AgentLLMError(
         "the reasoning model is unavailable or returned invalid JSON"

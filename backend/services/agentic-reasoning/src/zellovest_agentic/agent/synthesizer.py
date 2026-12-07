@@ -6,9 +6,8 @@ and must surface unavailable data as unavailable - never as zero. Citations are
 restricted to evidence ids produced by the executor, so the model cannot cite a
 document that was not retrieved (PRD 25.8 / M8 evidence-first rules).
 
-When the model is unavailable, a deterministic summary of the evidence is
-returned instead of failing the request. That fallback is deliberately plain:
-it lists what was observed and what could not be observed.
+When the model is unavailable, the response explains that an answer could not
+be generated. Retrieved passages remain evidence, not a substitute answer.
 """
 
 from __future__ import annotations
@@ -53,12 +52,16 @@ Hard rules:
 4. If a tool failed or returned `available: false`, say the data is unavailable.
    Never treat unavailable data as zero or as "none exists".
 5. Cite only evidence ids from the supplied evidence list. Do not invent ids.
+   Put an inline evidence id next to each material factual claim and include the
+   same ids in citations. Cite the specific page supporting that claim.
 6. Quote source passages sparingly and attribute filename/page/section.
    For document evidence, the passage is source context on the cited page;
    the excerpt is the matching child. Never attribute a different page to it.
 7. Be concise and specific. Use short markdown paragraphs or bullets. Money keeps its currency.
 8. If the evidence cannot answer the question, say what is missing and what source
    or retry would help.
+   Set insufficient_evidence to true if no supplied evidence answers the question;
+   do not treat a loosely related search result as an answer.
 9. Never state that an action was completed unless the evidence marks it executed.
    Proposed actions are proposals only.
 10. Lead with the answer. Never display tool names, internal evidence IDs, UUIDs,
@@ -77,6 +80,7 @@ Return one JSON object:
   "hypotheses": ["..."],
   "needs_review": ["..."],
   "citations": ["ev-1"],
+  "insufficient_evidence": false,
   "confidence": 0.0
 }
 """
@@ -253,6 +257,14 @@ def _evidence_payload(
     evidence_budget = remaining // 2 if structured_outcomes else remaining
     evidence_remaining = evidence_budget
     ordered_evidence = sorted(execution.evidence, key=lambda item: item.kind == "document")
+    # Avoid allocating so little space per hit that the model receives titles
+    # and citations but not enough passage text to answer the question.
+    max_evidence = max(1, evidence_budget // 1500)
+    selected = ordered_evidence[:max_evidence]
+    document = next((item for item in ordered_evidence if item.kind == "document"), None)
+    if document is not None and all(item.kind != "document" for item in selected):
+        selected[-1:] = [document]
+    ordered_evidence = selected
     for index, item in enumerate(ordered_evidence):
         if evidence_remaining <= 0:
             break
@@ -471,18 +483,30 @@ class AnswerSynthesizer:
         observations, gaps, actions = _evidence_payload(
             execution, self.settings.agent_evidence_chars
         )
+        payload = {
+            "question": question,
+            "intent": plan.intent,
+            "plan_rationale": plan.rationale,
+            "recent_history": history or [],
+            "tool_evidence": observations,
+            "unavailable_data": gaps,
+            "proposed_actions": actions,
+        }
+        allowed_ids = {str(item["evidence_id"]) for item in observations
+                       if item.get("evidence_id")}
         try:
+            candidate = complete_json(SYNTHESIS_SYSTEM_PROMPT, payload)
+            result = self._from_candidate(candidate, execution, allowed_ids=allowed_ids)
+            if result.source != "deterministic":
+                return result
+            logger.warning("agent_synthesis_invalid_answer", reason="missing_answer_or_citations")
             candidate = complete_json(
                 SYNTHESIS_SYSTEM_PROMPT,
-                {
-                    "question": question,
-                    "intent": plan.intent,
-                    "plan_rationale": plan.rationale,
-                    "recent_history": history or [],
-                    "tool_evidence": observations,
-                    "unavailable_data": gaps,
-                    "proposed_actions": actions,
-                },
+                {**payload, "repair_instruction": (
+                    "Return a direct answer with valid evidence IDs in citations, or set "
+                    "insufficient_evidence to true if the evidence cannot answer the question."
+                )},
+                attempts=1,
             )
         except AgentLLMError as exc:
             logger.warning("agent_synthesis_llm_unavailable", error_class=type(exc).__name__)
@@ -493,8 +517,6 @@ class AnswerSynthesizer:
                 reason="answer synthesis is temporarily unavailable",
             )
 
-        allowed_ids = {str(item["evidence_id"]) for item in observations
-                       if item.get("evidence_id")}
         return self._from_candidate(candidate, execution, allowed_ids=allowed_ids)
 
     def _from_candidate(
@@ -502,6 +524,17 @@ class AnswerSynthesizer:
         *, allowed_ids: set[str] | None = None,
     ) -> SynthesizedAnswer:
         """Validate an LLM answer against the evidence actually collected."""
+        if candidate.get("insufficient_evidence") is True:
+            if execution.data_gaps:
+                message = "I couldn't verify the answer from the available information. " + " ".join(
+                    dict.fromkeys(_friendly_gap_message(gap) for gap in execution.data_gaps[:8])
+                )
+            else:
+                message = "I couldn't find relevant information in the available records to answer that."
+            return SynthesizedAnswer(
+                answer=message, sections=AnswerSections(), citations=[],
+                confidence=0.0, source="insufficient_evidence",
+            )
         answer = str(candidate.get("answer") or "").strip()
         if not answer:
             return self._deterministic(
@@ -585,34 +618,28 @@ class AnswerSynthesizer:
         execution: ExecutionResult,
         reason: str,
     ) -> SynthesizedAnswer:
-        """Return a readable, honest summary without model synthesis."""
+        """Report missing evidence or synthesis failure without presenting raw passages."""
         lines: list[str] = []
         facts: list[str] = []
+        citations: list[Citation] = []
         if execution.evidence:
-            lines.append("Evidence retrieved from procurement records:")
+            lines.append(
+                "I found some records, but I couldn't generate a reliable answer right now. "
+                "Please try again."
+            )
             for item in execution.evidence[:12]:
                 structured = _structured_facts(item)
                 if structured:
                     facts.extend(structured)
-                    lines.extend(f"- {fact}" for fact in structured)
-                elif item.kind == "document":
-                    location = f", page {item.page}" if item.page is not None else ""
-                    source = f"{item.title}{location}"
-                    excerpt = " ".join((item.excerpt or "").split())[:480]
-                    if excerpt:
-                        lines.append(f"- **{source}**\n  > {excerpt}")
-                    else:
-                        lines.append(f"- {source}")
-                    facts.append(f"Source found: {source}")
-                elif item.title:
-                    lines.append(f"- {item.title}")
-                    facts.append(item.title)
+                    citations.append(_citation_for(item))
+            if facts:
+                lines.append("Verified records report:")
+                lines.extend(f"- {fact}" for fact in facts)
         elif execution.proposed_actions:
             lines.append("I prepared the requested action for your review.")
         else:
             lines.append(
-                "I couldn't retrieve enough evidence to answer that reliably. "
-                "No conclusion should be drawn from the missing information."
+                "I couldn't find relevant information in the available records to answer that."
             )
         if execution.data_gaps:
             gap_messages = list(dict.fromkeys(
@@ -622,23 +649,23 @@ class AnswerSynthesizer:
                 lines.append("")
                 lines.append("I couldn't verify some requested details: " + " ".join(gap_messages))
             elif not execution.evidence and gap_messages:
-                lines = ["Unavailable data, not zero: " + " ".join(gap_messages)]
+                if all(gap.code in {"no_matches", "no_eligible_documents"}
+                       for gap in execution.data_gaps):
+                    lines = ["I couldn't find relevant information in the available records "
+                             "to answer that."]
+                else:
+                    lines = ["I couldn't verify the answer. " + " ".join(gap_messages)]
         if execution.proposed_actions:
             lines.append("")
             lines.append("Action status:")
             for action in execution.proposed_actions:
                 status = "executed" if action.executed else "awaiting confirmation"
                 lines.append(f"- {action.description}: {status}")
-        needs_review: list[str] = []
-        citations = [
-            _citation_for(item)
-            for item in execution.evidence[:12]
-        ]
         return SynthesizedAnswer(
             answer="\n".join(lines)[:20000],
-            sections=AnswerSections(facts=facts, needs_review=needs_review),
+            sections=AnswerSections(facts=facts),
             citations=citations,
-            confidence=0.35 if execution.evidence and not execution.data_gaps else 0.2,
+            confidence=0.0,
             source="deterministic",
         )
 

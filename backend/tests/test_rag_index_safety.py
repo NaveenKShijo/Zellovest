@@ -173,6 +173,32 @@ def test_hybrid_search_falls_back_without_weakening_scope(
         rag.search_documents(tenant_id="tenant-a", query="notice", document_ids=["doc"])
 
 
+def test_expanded_query_preserves_all_qdrant_filters(qdrant: QdrantStub) -> None:
+    """The extra search branch never broadens the tenant or document boundary."""
+    rag.search_documents(tenant_id="tenant-a", query="renewal notice", document_ids=["doc"])
+    body = next(body for _, url, body in qdrant.writes if url.endswith("/points/query"))
+    assert len(body["prefetch"]) == 3
+    assert all(branch["filter"] == body["filter"] for branch in body["prefetch"])
+    assert {"key": "tenant_id", "match": {"value": "tenant-a"}} in body["filter"]["must"]
+    assert {"key": "document_id", "match": {"any": ["doc"]}} in body["filter"]["must"]
+
+
+def test_reranker_failure_marks_results_degraded(
+    qdrant: QdrantStub, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Search remains available while benchmark callers can detect a fallback."""
+    settings = rag._rag_settings()
+    settings.rag_rerank_model = "model"
+    qdrant.query_points = [{"payload": {"tenant_id": "tenant-a", "document_id": "doc",
+                                         "chunk_id": "chunk", "content": "notice"},
+                            "score": 0.5}]
+    def fail(*args: Any, **kwargs: Any) -> None:
+        """Simulate an unavailable reranker."""
+        raise RuntimeError("unavailable")
+    monkeypatch.setattr(rag, "_rerank", fail)
+    assert rag.search_documents(tenant_id="tenant-a", query="notice").degraded
+
+
 def test_layout_deduplicates_table_blocks_and_repeats_headers() -> None:
     """Table fragments retain headers and table text is not indexed twice."""
     row = "item " * 200

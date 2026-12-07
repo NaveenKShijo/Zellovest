@@ -107,7 +107,9 @@ def _paragraphs(text: str, max_chars: int = 900, overlap_chars: int = 120) -> li
     return chunks
 
 
-def build_passages(artifact: dict[str, Any], *, document_id: str) -> list[Passage]:
+def build_passages(
+    artifact: dict[str, Any], *, document_id: str, document_type: str | None = None,
+) -> list[Passage]:
     """Build page-specific section parents and table-aware, source-located children."""
     extraction = artifact.get("extraction") or {}
     pages = extraction.get("pages") or []
@@ -228,7 +230,8 @@ def build_passages(artifact: dict[str, Any], *, document_id: str) -> list[Passag
                              _paragraphs(row_text, max_chars=chunk_size,
                                          overlap_chars=min(60, chunk_size // 4))]
             else:
-                fragments = _paragraphs(text, max_chars=500, overlap_chars=60)
+                size = 900 if document_type in {"contract", "amendment"} else 500
+                fragments = _paragraphs(text, max_chars=size, overlap_chars=120 if size == 900 else 60)
             for content in fragments:
                 digest = hashlib.sha1(content.encode("utf-8")).hexdigest()[:12]
                 point_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{parent_id}:{index}:{digest}"))
@@ -239,7 +242,8 @@ def build_passages(artifact: dict[str, Any], *, document_id: str) -> list[Passag
     if not passages and has_page_content and str(extraction.get("full_text") or "").strip():
         # Some older artifacts contain unusable table structures alongside full text.
         return build_passages(
-            {"extraction": {"full_text": extraction["full_text"]}}, document_id=document_id
+            {"extraction": {"full_text": extraction["full_text"]}}, document_id=document_id,
+            document_type=document_type,
         )
     return passages
 
@@ -357,7 +361,7 @@ def index_document(
     if collection is None and mirror and mirror not in collections:
         collections.append(mirror)
     started = time.perf_counter()
-    passages = build_passages(artifact, document_id=document_id)
+    passages = build_passages(artifact, document_id=document_id, document_type=document_type)
     if not passages:
         raise ValueError("document extraction contains no indexable content")
     embedding_texts = [
@@ -655,12 +659,27 @@ def _rerank(query: str, rows: list[dict[str, Any]], *, model: str) -> list[dict[
             for item in data]
 
 
+def _expanded_query(query: str) -> str | None:
+    """Add bounded procurement vocabulary without modifying the original query."""
+    synonyms = (
+        (r"\brenew(?:al|s|ed)?\b", "automatic renewal expiration extend"),
+        (r"\bnotice\b", "written notice notification days prior"),
+        (r"\bterminat(?:ion|e|ed|ing)\b", "cancellation cancel end agreement"),
+        (r"\binvoice\b", "billing charge payment"),
+        (r"\bdiscrepanc(?:y|ies)\b", "variance mismatch overcharge"),
+        (r"\bprice\b", "pricing fee rate increase"),
+    )
+    additions = [terms for pattern, terms in synonyms if re.search(pattern, query, re.I)]
+    return f"{query} {' '.join(additions)}" if additions else None
+
+
 def search_documents(
     *, tenant_id: str, query: str, vendor_id: str | None = None,
     document_type: str | None = None, document_id: str | None = None,
     document_types: Sequence[str] | None = None, limit: int = 10,
     technique: str | None = None, fail_on_missing_collection: bool = False,
     document_ids: Sequence[str] | None = None, collection: str | None = None,
+    query_expansion: bool = True,
 ) -> list[dict[str, Any]]:
     """Search Qdrant with dense and sparse retrieval, then fuse ranks with RRF.
 
@@ -730,6 +749,15 @@ def search_documents(
             degraded = True
             logger.warning("rag_sparse_query_unavailable", tenant_id=tenant_id,
                            error_class=type(exc).__name__)
+    expanded_sparse = None
+    expanded = _expanded_query(query) if query_expansion and hybrid and sparse is not None else None
+    if expanded:
+        try:
+            expanded_sparse = _sparse_query(expanded)
+        except Exception as exc:
+            degraded = True
+            logger.warning("rag_query_expansion_unavailable", tenant_id=tenant_id,
+                           error_class=type(exc).__name__)
     if dense is None and sparse is None:
         raise RuntimeError("both document search encoders are unavailable")
     effective_technique = ("sparse" if dense is None else "dense" if sparse is None else technique)
@@ -745,6 +773,11 @@ def search_documents(
                  "limit": candidate_limit * 3},
             ], "query": {"fusion": "rrf"}, "filter": query_filter,
                 "limit": candidate_limit, "with_payload": True}
+            if expanded_sparse is not None:
+                request_body["prefetch"].append(
+                    {"query": expanded_sparse, "using": _SPARSE_NAME,
+                     "filter": query_filter, "limit": candidate_limit * 3}
+                )
         else:
             request_body = {"query": dense if effective_technique == "dense" else sparse,
                             "using": (_DENSE_NAME if effective_technique == "dense"
@@ -777,6 +810,7 @@ def search_documents(
         try:
             rows = _rerank(query, rows, model=rerank_model)
         except Exception as exc:
+            degraded = True
             logger.warning("rag_rerank_failed", tenant_id=tenant_id,
                            error_class=type(exc).__name__)
     # Keep one strongest hit per parent to avoid consuming the context with

@@ -27,6 +27,8 @@ def main() -> None:
     parser.add_argument("--collection", action="append", default=[],
                         help="Collection to test; repeat to compare index versions")
     parser.add_argument("--rerank", action="store_true", help="Also test configured reranker")
+    parser.add_argument("--no-query-expansion", action="store_true",
+                        help="Measure the original query without synonym expansion")
     args = parser.parse_args()
     data = args.labels.read_bytes()
     cases = json.loads(data.decode("utf-8"))
@@ -43,7 +45,8 @@ def main() -> None:
         techniques.append("hybrid_rerank")
     reports = {
         collection: benchmark_retrieval(
-            cases, partial(search_documents, collection=collection),
+            cases, partial(search_documents, collection=collection,
+                           query_expansion=not args.no_query_expansion),
             tenant_id=args.tenant, k=args.k, techniques=techniques,
         ) for collection in collections
     }
@@ -55,6 +58,7 @@ def main() -> None:
         } for collection, report in reports.items()
     }
     print(json.dumps({"dataset_sha256": hashlib.sha256(data).hexdigest(),
+                      "query_expansion": not args.no_query_expansion,
                       "embedding_model": settings.voyage_model,
                       "rerank_model": settings.rag_rerank_model if args.rerank else None,
                       "baseline_collection": collections[0], "collections": reports,

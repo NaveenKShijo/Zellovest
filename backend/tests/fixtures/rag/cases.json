@@ -1,0 +1,407 @@
+[
+  {
+    "id": "synthetic-01",
+    "query": "What is Acme’s renewal notice period?",
+    "question": "What is Acme’s renewal notice period?",
+    "expected_answer": "90 days",
+    "answer_spans": [
+      "90 days"
+    ],
+    "relevant_document_ids": [
+      "acme-contract"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-contract",
+        "page": 1
+      }
+    ],
+    "expected_section": "RENEWAL"
+  },
+  {
+    "id": "synthetic-02",
+    "query": "When does the Acme agreement end?",
+    "question": "When does the Acme agreement end?",
+    "expected_answer": "31 December 2027",
+    "answer_spans": [
+      "31 December 2027"
+    ],
+    "relevant_document_ids": [
+      "acme-contract"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-contract",
+        "page": 2
+      }
+    ],
+    "expected_section": "TERM"
+  },
+  {
+    "id": "synthetic-03",
+    "query": "How long does Acme have to cure a material breach?",
+    "question": "How long does Acme have to cure a material breach?",
+    "expected_answer": "30 days",
+    "answer_spans": [
+      "30 days"
+    ],
+    "relevant_document_ids": [
+      "acme-contract"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-contract",
+        "page": 3
+      }
+    ],
+    "expected_section": "TERMINATION"
+  },
+  {
+    "id": "synthetic-04",
+    "query": "What is the cap on Acme price increases?",
+    "question": "What is the cap on Acme price increases?",
+    "expected_answer": "4 percent",
+    "answer_spans": [
+      "4 percent"
+    ],
+    "relevant_document_ids": [
+      "acme-contract"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-contract",
+        "page": 4
+      }
+    ],
+    "expected_section": "PRICE"
+  },
+  {
+    "id": "synthetic-05",
+    "query": "What are Acme’s payment terms?",
+    "question": "What are Acme’s payment terms?",
+    "expected_answer": "45 days",
+    "answer_spans": [
+      "45 days"
+    ],
+    "relevant_document_ids": [
+      "acme-contract"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-contract",
+        "page": 5
+      }
+    ],
+    "expected_section": "PAYMENT"
+  },
+  {
+    "id": "synthetic-06",
+    "query": "What is Acme’s amended annual seat price?",
+    "question": "What is Acme’s amended annual seat price?",
+    "expected_answer": "USD 120",
+    "answer_spans": [
+      "USD 120"
+    ],
+    "relevant_document_ids": [
+      "acme-amendment"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-amendment",
+        "page": 1
+      }
+    ],
+    "expected_section": "PRICING AMENDMENT"
+  },
+  {
+    "id": "synthetic-07",
+    "query": "When does the Acme amendment become effective?",
+    "question": "When does the Acme amendment become effective?",
+    "expected_answer": "1 January 2027",
+    "answer_spans": [
+      "1 January 2027"
+    ],
+    "relevant_document_ids": [
+      "acme-amendment"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-amendment",
+        "page": 2
+      }
+    ],
+    "expected_section": "EFFECTIVE DATE"
+  },
+  {
+    "id": "synthetic-08",
+    "query": "How many Acme seats are committed?",
+    "question": "How many Acme seats are committed?",
+    "expected_answer": "100 seats",
+    "answer_spans": [
+      "100 seats"
+    ],
+    "relevant_document_ids": [
+      "acme-amendment"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-amendment",
+        "page": 3
+      }
+    ],
+    "expected_section": "SEATS"
+  },
+  {
+    "id": "synthetic-09",
+    "query": "Where should Acme contract notice be sent?",
+    "question": "Where should Acme contract notice be sent?",
+    "expected_answer": "contracts@example.invalid",
+    "answer_spans": [
+      "contracts@example.invalid"
+    ],
+    "relevant_document_ids": [
+      "acme-amendment"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-amendment",
+        "page": 4
+      }
+    ],
+    "expected_section": "NOTICE"
+  },
+  {
+    "id": "synthetic-10",
+    "query": "Which Acme document controls when the amendment conflicts with the original?",
+    "question": "Which Acme document controls when the amendment conflicts with the original?",
+    "expected_answer": "This amendment",
+    "answer_spans": [
+      "This amendment"
+    ],
+    "relevant_document_ids": [
+      "acme-amendment"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-amendment",
+        "page": 5
+      }
+    ],
+    "expected_section": "PRECEDENCE"
+  },
+  {
+    "id": "synthetic-11",
+    "query": "What is the total of Acme invoice AC-104?",
+    "question": "What is the total of Acme invoice AC-104?",
+    "expected_answer": "USD 12,800",
+    "answer_spans": [
+      "USD 12,800"
+    ],
+    "relevant_document_ids": [
+      "acme-invoice"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-invoice",
+        "page": 1
+      }
+    ],
+    "expected_section": "INVOICE TOTAL"
+  },
+  {
+    "id": "synthetic-12",
+    "query": "What seat rate does Acme invoice AC-104 charge?",
+    "question": "What seat rate does Acme invoice AC-104 charge?",
+    "expected_answer": "USD 128",
+    "answer_spans": [
+      "USD 128"
+    ],
+    "relevant_document_ids": [
+      "acme-invoice"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-invoice",
+        "page": 2
+      }
+    ],
+    "expected_section": "INVOICE SEATS"
+  },
+  {
+    "id": "synthetic-13",
+    "query": "When was Acme invoice AC-104 issued?",
+    "question": "When was Acme invoice AC-104 issued?",
+    "expected_answer": "15 January 2027",
+    "answer_spans": [
+      "15 January 2027"
+    ],
+    "relevant_document_ids": [
+      "acme-invoice"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-invoice",
+        "page": 3
+      }
+    ],
+    "expected_section": "INVOICE DATE"
+  },
+  {
+    "id": "synthetic-14",
+    "query": "When is Acme invoice AC-104 due?",
+    "question": "When is Acme invoice AC-104 due?",
+    "expected_answer": "1 March 2027",
+    "answer_spans": [
+      "1 March 2027"
+    ],
+    "relevant_document_ids": [
+      "acme-invoice"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-invoice",
+        "page": 4
+      }
+    ],
+    "expected_section": "DUE DATE"
+  },
+  {
+    "id": "synthetic-15",
+    "query": "What is the Acme invoice number?",
+    "question": "What is the Acme invoice number?",
+    "expected_answer": "AC-104",
+    "answer_spans": [
+      "AC-104"
+    ],
+    "relevant_document_ids": [
+      "acme-invoice"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-invoice",
+        "page": 5
+      }
+    ],
+    "expected_section": "INVOICE NUMBER"
+  },
+  {
+    "id": "synthetic-16",
+    "query": "What is Beta’s renewal notice period?",
+    "question": "What is Beta’s renewal notice period?",
+    "expected_answer": "60 days",
+    "answer_spans": [
+      "60 days"
+    ],
+    "relevant_document_ids": [
+      "beta-contract"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "beta-contract",
+        "page": 1
+      }
+    ],
+    "expected_section": "RENEWAL"
+  },
+  {
+    "id": "synthetic-17",
+    "query": "How much notice is needed to terminate Beta for convenience?",
+    "question": "How much notice is needed to terminate Beta for convenience?",
+    "expected_answer": "120 days",
+    "answer_spans": [
+      "120 days"
+    ],
+    "relevant_document_ids": [
+      "beta-contract"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "beta-contract",
+        "page": 2
+      }
+    ],
+    "expected_section": "TERMINATION"
+  },
+  {
+    "id": "synthetic-18",
+    "query": "When does the Beta agreement expire?",
+    "question": "When does the Beta agreement expire?",
+    "expected_answer": "30 June 2028",
+    "answer_spans": [
+      "30 June 2028"
+    ],
+    "relevant_document_ids": [
+      "beta-contract"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "beta-contract",
+        "page": 3
+      }
+    ],
+    "expected_section": "TERM"
+  },
+  {
+    "id": "synthetic-19",
+    "query": "What is the Beta annual subscription fee?",
+    "question": "What is the Beta annual subscription fee?",
+    "expected_answer": "EUR 24,000",
+    "answer_spans": [
+      "EUR 24,000"
+    ],
+    "relevant_document_ids": [
+      "beta-contract"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "beta-contract",
+        "page": 4
+      }
+    ],
+    "expected_section": "PRICE"
+  },
+  {
+    "id": "synthetic-20",
+    "query": "What are Beta’s invoice payment terms?",
+    "question": "What are Beta’s invoice payment terms?",
+    "expected_answer": "30 days",
+    "answer_spans": [
+      "30 days"
+    ],
+    "relevant_document_ids": [
+      "beta-contract"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "beta-contract",
+        "page": 5
+      }
+    ],
+    "expected_section": "PAYMENT"
+  },
+  {
+    "id": "synthetic-21",
+    "query": "How much more per seat does Acme invoice AC-104 charge than the amended rate?",
+    "question": "How much more per seat does Acme invoice AC-104 charge than the amended rate?",
+    "expected_answer": "USD 8",
+    "answer_spans": [
+      "USD 120",
+      "USD 128"
+    ],
+    "relevant_document_ids": [
+      "acme-amendment",
+      "acme-invoice"
+    ],
+    "relevant_pages": [
+      {
+        "document_id": "acme-amendment",
+        "page": 1
+      },
+      {
+        "document_id": "acme-invoice",
+        "page": 2
+      }
+    ],
+    "expected_section": "PRICING AMENDMENT; INVOICE SEATS"
+  }
+]

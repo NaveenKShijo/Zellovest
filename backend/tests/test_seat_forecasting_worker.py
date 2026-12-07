@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import date, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -94,7 +94,7 @@ def test_raw_feed_validation_allows_missing_optional_feeds_and_builds_empty_tabl
         def list_blobs(self, bucket: str, *, prefix: str) -> list[_Blob]:
             """Return a valid object for required feeds and none for optional feeds."""
             assert bucket == "raw-bucket"
-            if prefix.endswith("okta_logs/sync=") or prefix.endswith("license_contracts/sync="):
+            if prefix.endswith(("okta_logs/sync=", "license_contracts/sync=")):
                 return [_Blob(prefix + "batch-1/events.jsonl.gz")]
             return []
 
@@ -155,7 +155,6 @@ def test_raw_feed_validation_accepts_all_four_feeds(monkeypatch: pytest.MonkeyPa
 
         def __init__(self, **_: Any) -> None:
             """Accept the configured project argument from the storage client."""
-            pass
 
         def list_blobs(self, bucket: str, *, prefix: str) -> list[_Blob]:
             """Return one object under the requested prefix."""
@@ -359,7 +358,8 @@ def test_worker_uses_parquet_feature_mock_and_inserts_forecasts(
         "load_renewal_candidates",
         lambda *_args, **_kwargs: {
             str(feature_rows[0]["vendor_id"]): seat_forecasting.RenewalCandidate(
-                str(feature_rows[0]["vendor_id"]), date.today() + timedelta(days=60)
+                str(feature_rows[0]["vendor_id"]),
+                datetime.now(tz=UTC).date() + timedelta(days=60),
             )
         },
     )
@@ -442,7 +442,7 @@ def test_heuristic_forecast_persists_observed_seat_count_without_loading_model(
         ActiveSeat("employee-a", vendor_id, None, "Sales", 2),
         ActiveSeat("employee-b", vendor_id, None, "Sales", 1),
     ]
-    renewal = date.today() + timedelta(days=60)
+    renewal = datetime.now(tz=UTC).date() + timedelta(days=60)
     engine = create_engine("sqlite+pysqlite:///:memory:")
     SeatForecast.__table__.create(engine)
     factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
@@ -502,7 +502,7 @@ def test_no_assignment_heuristic_is_explicit_and_does_not_fabricate_seats() -> N
         tenant_id="tenant-one",
         horizon_days=60,
         candidate=seat_forecasting.RenewalCandidate(
-            vendor_id, date.today() + timedelta(days=60)
+            vendor_id, datetime.now(tz=UTC).date() + timedelta(days=60)
         ),
         active_seats=[],
         assessment=assessment,

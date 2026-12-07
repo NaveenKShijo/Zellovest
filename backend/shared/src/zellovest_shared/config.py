@@ -128,7 +128,7 @@ class Settings(BaseSettings):
         default="zellovest_documents", alias="QDRANT_COLLECTION"
     )
     qdrant_mirror_collection: str = Field(default="", alias="QDRANT_MIRROR_COLLECTION")
-    rag_rerank_model: str = Field(default="", alias="RAG_RERANK_MODEL")
+    rag_rerank_model: str = Field(default="rerank-3-lite", alias="RAG_RERANK_MODEL")
     rag_rerank_url: str = Field(
         default="https://api.voyageai.com/v1/rerank", alias="RAG_RERANK_URL"
     )

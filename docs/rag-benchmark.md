@@ -51,3 +51,48 @@ or latency regressions before switching. The benchmark does not measure
 answer faithfulness, unsupported claims, or answerability. The existing
 `/rag/evaluate` endpoint uses generated questions and an LLM judge; its scores
 are diagnostic and are not a substitute for independently labeled evaluation.
+
+Add `answer_spans` as a list of exact source text fragments to report the mean
+fraction present in retrieved content from labeled documents. This is a
+mechanical proxy: it does not establish entailment, correctness or citation
+support. Queries with any degraded encoder, expansion, or reranker abort the
+benchmark. Use `--no-query-expansion` to obtain the original-query baseline;
+run with and without it against the same index, model, labels and `--k 5`.
+Compare chunking changes using two separately built collections and matching
+labels. Existing vectors must be rebuilt to apply the new chunking.
+
+The repository includes 21 **synthetic** cases and artificial source documents
+in `backend/tests/fixtures/rag/`. These exercise the benchmark; they are not a
+representative customer quality evaluation. For an isolated Qdrant instance,
+from `backend`, run:
+
+```sh
+PYTHONPATH=shared/src python index_synthetic_rag.py --tenant synthetic-rag-test \
+  --collection synthetic_rag_test
+PYTHONPATH=shared/src python benchmark_rag.py tests/fixtures/rag/cases.json \
+  --tenant synthetic-rag-test --collection synthetic_rag_test --k 5 --rerank
+```
+
+Indexing and reranking make paid provider requests. The fixture script refuses
+aliases, the active collection and names outside its synthetic prefix. It does
+not populate the relational document records used by MCP and therefore does
+not by itself make the synthetic cases runnable through Ask AI.
+
+For real Ask AI evaluation use independently reviewed cases with `id`,
+`question`, `expected_answer` and source/page labels for an authorized tenant.
+Pass `--review-output path.json` to `benchmark_ask_ai.py` to create a private
+file containing first-run responses for reviewers. It must not already exist;
+it contains sensitive question and answer data, so store it securely and do
+not commit it. The automatic expected-answer text check is only a signal.
+Reviewers should inspect the answer and actual cited source pages, then create
+a separate JSON array with one entry per case:
+
+```json
+[{"id": "case-1", "correct": true, "citations_present": true,
+  "citations_supported": true}]
+```
+
+Run `python review_rag_results.py cases.json reviews.json` to calculate the
+reviewed rates. Every case needs a judgment; unavailable or failed responses
+must not be silently excluded. For deliberately unanswerable cases, define the
+expected abstention and whether citations are required in the review protocol.

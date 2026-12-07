@@ -36,9 +36,13 @@ cancellation workflow; the index outbox is not a deletion outbox.
 Search resolves tenant, vendor, document, date and type constraints in
 PostgreSQL before querying Qdrant by tenant and eligible document IDs. It
 rechecks scope after retrieval, so stale Qdrant metadata cannot hide or expose
-another vendor's documents. Search uses Qdrant RRF, parent diversification, and an optional Voyage
-reranker. Set `RAG_RERANK_MODEL` only when its extra provider calls and costs
-are approved. Search falls back to RRF if that call fails. `date_from` and
+another vendor's documents. Search uses Qdrant RRF, bounded procurement synonym
+expansion, parent diversification, and a Voyage reranker. The default
+`RAG_RERANK_MODEL` is `rerank-3-lite`; set it to an empty string to disable the
+additional paid provider calls. Search falls back to RRF and reports degraded
+search if the reranker fails. Contract and amendment children use a larger
+chunk size for newly indexed generations; existing points are unchanged until
+reindexed. `date_from` and
 `date_to` are inclusive **UTC dates added**, resolved from PostgreSQL within
 Document Knowledge MCP; they do not mean effective dates or renewal dates.
 Logs include tenant, counts, timing, and error class, not source passages.

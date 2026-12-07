@@ -21,8 +21,8 @@ from sqlalchemy.orm import Session
 from zellovest_shared.config import Settings, get_settings
 from zellovest_shared.db.core import Department, Employee
 from zellovest_shared.db.intelligence import LicenseAssignment, SeatForecast
-from zellovest_shared.db.transact import Contract, ContractStatus
 from zellovest_shared.db.session import get_session_factory
+from zellovest_shared.db.transact import Contract, ContractStatus
 from zellovest_shared.logging_conf import get_logger
 from zellovest_shared.workers.gcs_writer import make_storage_client
 

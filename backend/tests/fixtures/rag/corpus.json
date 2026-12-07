@@ -1,0 +1,130 @@
+[
+  {
+    "document_id": "acme-contract",
+    "document_type": "contract",
+    "vendor_name": "Acme",
+    "filename": "acme-contract.txt",
+    "artifact": {
+      "extraction": {
+        "pages": [
+          {
+            "page_number": 1,
+            "text": "RENEWAL\nThe agreement renews automatically each year unless either party gives 90 days written notice."
+          },
+          {
+            "page_number": 2,
+            "text": "TERM\nThe initial agreement ends on 31 December 2027."
+          },
+          {
+            "page_number": 3,
+            "text": "TERMINATION\nEither party may terminate for a material breach that remains uncured for 30 days after written notice."
+          },
+          {
+            "page_number": 4,
+            "text": "PRICE\nAnnual price increases are capped at 4 percent."
+          },
+          {
+            "page_number": 5,
+            "text": "PAYMENT\nInvoices are payable within 45 days of receipt."
+          }
+        ]
+      }
+    }
+  },
+  {
+    "document_id": "acme-amendment",
+    "document_type": "amendment",
+    "vendor_name": "Acme",
+    "filename": "acme-amendment.txt",
+    "artifact": {
+      "extraction": {
+        "pages": [
+          {
+            "page_number": 1,
+            "text": "PRICING AMENDMENT\nBeginning 1 January 2027 the annual seat price is USD 120 per seat."
+          },
+          {
+            "page_number": 2,
+            "text": "EFFECTIVE DATE\nThis amendment becomes effective on 1 January 2027."
+          },
+          {
+            "page_number": 3,
+            "text": "SEATS\nThe customer commits to 100 seats."
+          },
+          {
+            "page_number": 4,
+            "text": "NOTICE\nNotice must be sent to contracts@example.invalid."
+          },
+          {
+            "page_number": 5,
+            "text": "PRECEDENCE\nThis amendment controls if it conflicts with the original agreement."
+          }
+        ]
+      }
+    }
+  },
+  {
+    "document_id": "acme-invoice",
+    "document_type": "invoice",
+    "vendor_name": "Acme",
+    "filename": "acme-invoice.txt",
+    "artifact": {
+      "extraction": {
+        "pages": [
+          {
+            "page_number": 1,
+            "text": "INVOICE TOTAL\nInvoice AC-104 totals USD 12,800."
+          },
+          {
+            "page_number": 2,
+            "text": "INVOICE SEATS\nInvoice AC-104 bills 100 seats at USD 128 each."
+          },
+          {
+            "page_number": 3,
+            "text": "INVOICE DATE\nInvoice AC-104 was issued on 15 January 2027."
+          },
+          {
+            "page_number": 4,
+            "text": "DUE DATE\nInvoice AC-104 is due on 1 March 2027."
+          },
+          {
+            "page_number": 5,
+            "text": "INVOICE NUMBER\nThe invoice number is AC-104."
+          }
+        ]
+      }
+    }
+  },
+  {
+    "document_id": "beta-contract",
+    "document_type": "contract",
+    "vendor_name": "Beta",
+    "filename": "beta-contract.txt",
+    "artifact": {
+      "extraction": {
+        "pages": [
+          {
+            "page_number": 1,
+            "text": "RENEWAL\nThe Beta agreement renews annually unless the customer provides 60 days written notice."
+          },
+          {
+            "page_number": 2,
+            "text": "TERMINATION\nThe customer may terminate for convenience with 120 days written notice."
+          },
+          {
+            "page_number": 3,
+            "text": "TERM\nThe Beta agreement expires on 30 June 2028."
+          },
+          {
+            "page_number": 4,
+            "text": "PRICE\nThe annual subscription fee is EUR 24,000."
+          },
+          {
+            "page_number": 5,
+            "text": "PAYMENT\nBeta invoices are payable within 30 days of receipt."
+          }
+        ]
+      }
+    }
+  }
+]

@@ -40,12 +40,18 @@ def benchmark_retrieval(
             for item in pages
         ):
             raise ValueError("relevant_pages must contain labeled document_id and positive page")
+        spans = case.get("answer_spans", [])
+        if not isinstance(spans, list) or any(
+            not isinstance(span, str) or not span.strip() for span in spans
+        ):
+            raise ValueError("answer_spans must contain non-empty strings")
 
     results: dict[str, Any] = {}
     for technique in techniques:
         recall, reciprocal_rank, ndcg, latency = [], [], [], []
         page_recall: list[float] = []
         page_mrr: list[float] = []
+        answer_coverage: list[float] = []
         for case in cases:
             started = time.perf_counter()
             rows = retrieve(
@@ -53,6 +59,8 @@ def benchmark_retrieval(
                 vendor_id=case.get("vendor_id"), document_type=case.get("document_type"),
                 limit=k, fail_on_missing_collection=True,
             )
+            if getattr(rows, "degraded", False):
+                raise RuntimeError("retrieval degraded; benchmark comparison is invalid")
             latency.append((time.perf_counter() - started) * 1000)
             relevant = set(case["relevant_document_ids"])
             # Evaluate unique documents; repeated chunks must not inflate scores.
@@ -72,6 +80,14 @@ def benchmark_retrieval(
                 page_hits = [int(page in relevant_pages) for page in ranked_pages]
                 page_recall.append(sum(page_hits) / len(relevant_pages))
                 page_mrr.append(next((1 / i for i, hit in enumerate(page_hits, 1) if hit), 0.0))
+            if case.get("answer_spans"):
+                source_text = "\n".join(
+                    str(row.get("parent_content") or row.get("content") or "")
+                    for row in rows if str(row.get("document_id") or "") in relevant
+                ).casefold()
+                answer_coverage.append(sum(
+                    span.casefold() in source_text for span in case["answer_spans"]
+                ) / len(case["answer_spans"]))
         sorted_latency = sorted(latency)
         results[technique] = {
             "recall_at_k": statistics.mean(recall),
@@ -84,6 +100,8 @@ def benchmark_retrieval(
         if page_recall:
             results[technique]["page_recall_at_k"] = statistics.mean(page_recall)
             results[technique]["page_mrr_at_k"] = statistics.mean(page_mrr)
+        if answer_coverage:
+            results[technique]["answer_span_coverage_at_k"] = statistics.mean(answer_coverage)
     baseline = results[techniques[0]]
     differences = {
         name: {metric: values[metric] - baseline[metric] for metric in values}
