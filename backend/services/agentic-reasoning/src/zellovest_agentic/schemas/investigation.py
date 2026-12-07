@@ -11,6 +11,7 @@ class InvestigationCitation(BaseModel):
     """A structured source reference supporting an investigation finding."""
 
     tool: str
+    title: str | None = None
     source_id: str | None = None
     document_id: str | None = None
     page: int | None = None

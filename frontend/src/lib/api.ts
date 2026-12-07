@@ -210,6 +210,9 @@ export function useApi() {
         options?: {
           vendorId?: string;
           vendorName?: string;
+          contractId?: string;
+          exceptionId?: string;
+          agentAction?: string;
           conversationId?: string;
           autoExecuteActions?: boolean;
           resetSubject?: boolean;
@@ -229,6 +232,9 @@ export function useApi() {
             context: {
               vendor_id: options?.vendorId || null,
               vendor_name: options?.vendorId ? options?.vendorName || null : null,
+              ...(options?.contractId ? { contract_id: options.contractId } : {}),
+              ...(options?.exceptionId ? { exception_id: options.exceptionId } : {}),
+              ...(options?.agentAction ? { agent_action: options.agentAction } : {}),
               ...(options?.resetSubject ? { reset_subject: true } : {}),
             },
             conversation_id: options?.conversationId,

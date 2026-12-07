@@ -87,6 +87,7 @@ from zellovest_shared.contract_versioning import (
     normalize_contract_number,
 )
 from zellovest_shared.logging_conf import get_logger
+from zellovest_shared.purchase_orders import normalize_purchase_order_number
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -1606,6 +1607,7 @@ async def _load_structured_data(
         )
         return {
             "invoice_number": invoice.invoice_number,
+            "po_number": (invoice.extra or {}).get("po_number"),
             "vendor_name": vendor_name,
             "invoice_date": invoice.invoice_date,
             "due_date": invoice.due_date,
@@ -2849,6 +2851,69 @@ async def commit_invoice_review(
     invoice_metadata.pop("commercial_reconciled_at", None)
     invoice_metadata.pop("commercial_review_reason", None)
     invoice_metadata.pop("commercial_exception_count", None)
+    submitted_po_number = str(body.po_number or "").strip()
+    if submitted_po_number:
+        previous_po_number = str(invoice_metadata.get("po_number") or "").strip()
+        if (
+            previous_po_number
+            and normalize_purchase_order_number(previous_po_number)
+            != normalize_purchase_order_number(submitted_po_number)
+            and invoice_metadata.get("po_link_source") == "invoice_po_number"
+        ):
+            invoice.po_id = None
+            invoice_metadata.pop("po_link_source", None)
+            if (
+                invoice_metadata.pop("po_contract_link_source", None)
+                == "invoice_po_number"
+            ):
+                invoice.contract_id = None
+        invoice_metadata["po_number"] = submitted_po_number
+        purchase_orders = (
+            await session.scalars(
+                select(PurchaseOrderRow).where(
+                    PurchaseOrderRow.tenant_id == upload.tenant_id,
+                    PurchaseOrderRow.vendor_id == vendor.id,
+                )
+            )
+        ).all()
+        normalized_po_number = normalize_purchase_order_number(submitted_po_number)
+        matching_purchase_orders = [
+            purchase_order
+            for purchase_order in purchase_orders
+            if normalize_purchase_order_number(purchase_order.po_number)
+            == normalized_po_number
+        ]
+        if len(matching_purchase_orders) == 1:
+            purchase_order = matching_purchase_orders[0]
+            invoice.po_id = purchase_order.id
+            if invoice.contract_id is None and purchase_order.contract_id is not None:
+                invoice.contract_id = purchase_order.contract_id
+                invoice_metadata["po_contract_link_source"] = "invoice_po_number"
+            invoice_metadata["po_link_source"] = "invoice_po_number"
+            logger.info(
+                "invoice_review_purchase_order_linked",
+                tenant_id=upload.tenant_id,
+                invoice_id=str(invoice.id),
+                po_id=str(purchase_order.id),
+                po_number=purchase_order.po_number,
+            )
+        elif len(matching_purchase_orders) > 1:
+            logger.warning(
+                "invoice_review_purchase_order_ambiguous",
+                tenant_id=upload.tenant_id,
+                invoice_id=str(invoice.id),
+                po_number=submitted_po_number,
+                match_count=len(matching_purchase_orders),
+            )
+    elif invoice_metadata.get("po_number"):
+        invoice_metadata.pop("po_number", None)
+        if invoice_metadata.pop("po_link_source", None) == "invoice_po_number":
+            invoice.po_id = None
+            if (
+                invoice_metadata.pop("po_contract_link_source", None)
+                == "invoice_po_number"
+            ):
+                invoice.contract_id = None
     invoice.extra = invoice_metadata
     invoice.reconciliation_status = "pending"
 
@@ -2902,6 +2967,7 @@ async def commit_invoice_review(
 
     header_values = {
         "invoice_number": invoice_number,
+        "po_number": submitted_po_number,
         "vendor_name": normalized_vendor_name,
         "invoice_date": invoice_date.isoformat(),
         "due_date": due_date.isoformat() if due_date else "",

@@ -7,6 +7,9 @@ keeps facts, calculations, hypotheses, and review requests separate.
 
 from __future__ import annotations
 
+import asyncio
+import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -23,11 +26,14 @@ from zellovest_agentic.schemas.investigation import (
 )
 
 logger = get_logger(__name__)
+ProgressFn = Callable[[dict[str, Any]], Awaitable[None]]
+_INVESTIGATION_CALL_TIMEOUT_SECONDS = 20.0
 
 
 def _citation(
     tool: str,
     *,
+    title: str | None = None,
     source_id: str | None = None,
     document_id: str | None = None,
     page: int | None = None,
@@ -37,6 +43,7 @@ def _citation(
     """Create one compact, source-preserving citation."""
     return InvestigationCitation(
         tool=tool,
+        title=title[:300] if title else None,
         source_id=source_id,
         document_id=document_id,
         page=page,
@@ -61,27 +68,50 @@ class ProcurementInvestigationAgent:
         purpose: str,
         gaps: list[InvestigationDataGap],
         trace: list[InvestigationToolTrace],
+        progress: ProgressFn | None = None,
     ) -> dict[str, Any] | None:
         """Call one read-only tool and surface controlled failures as data gaps."""
+        started = time.monotonic()
+        logger.info(
+            "procurement_investigation_tool_started",
+            tenant_id=identity.tenant_id,
+            correlation_id=identity.correlation_id,
+            tool=tool,
+        )
         try:
-            result = await self.pool.call_tool(tool, arguments, identity, purpose=purpose)
-        except McpHostError as exc:
-            gaps.append(InvestigationDataGap(tool=tool, code=exc.code, message=exc.message))
+            async with asyncio.timeout(_INVESTIGATION_CALL_TIMEOUT_SECONDS):
+                result = await self.pool.call_tool(tool, arguments, identity, purpose=purpose)
+        except (McpHostError, TimeoutError) as exc:
+            code = exc.code if isinstance(exc, McpHostError) else "timeout"
+            message = exc.message if isinstance(exc, McpHostError) else "Source timed out."
+            gaps.append(InvestigationDataGap(tool=tool, code=code, message=message))
             trace.append(InvestigationToolTrace(tool=tool, success=False))
             logger.info(
                 "procurement_investigation_tool_unavailable",
                 tenant_id=identity.tenant_id,
                 correlation_id=identity.correlation_id,
                 tool=tool,
-                code=exc.code,
+                code=code,
+                elapsed_ms=int((time.monotonic() - started) * 1000),
             )
+            if progress:
+                await progress({"tool": tool, "success": False})
             return None
         summary = str(result.data.get("summary") or "").strip() or None
         trace.append(InvestigationToolTrace(tool=tool, success=True, result_summary=summary))
+        logger.info(
+            "procurement_investigation_tool_completed",
+            tenant_id=identity.tenant_id,
+            correlation_id=identity.correlation_id,
+            tool=tool,
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+        )
+        if progress:
+            await progress({"tool": tool, "success": True})
         return result.data
 
     async def investigate(
-        self, exception_id: str, identity: McpIdentity
+        self, exception_id: str, identity: McpIdentity, *, progress: ProgressFn | None = None,
     ) -> ReconciliationInvestigationResponse:
         """Traverse source records and return a non-autonomous explanation.
 
@@ -104,6 +134,7 @@ class ProcurementInvestigationAgent:
             purpose="linked invoice, contract, PO, and deterministic exception",
             gaps=gaps,
             trace=trace,
+            progress=progress,
         )
         if root is None:
             return ReconciliationInvestigationResponse(
@@ -202,6 +233,7 @@ class ProcurementInvestigationAgent:
                 purpose="deterministic invoice-to-contract comparison",
                 gaps=gaps,
                 trace=trace,
+                progress=progress,
             )
         else:
             review.append(
@@ -279,6 +311,7 @@ class ProcurementInvestigationAgent:
                 purpose="prior invoices, card transactions, amendments, and renewal lineage",
                 gaps=gaps,
                 trace=trace,
+                progress=progress,
             )
         else:
             review.append(
@@ -393,6 +426,7 @@ class ProcurementInvestigationAgent:
                 purpose="source amendment passages and page provenance",
                 gaps=gaps,
                 trace=trace,
+                progress=progress,
             )
             if amendment_search:
                 chunks = (
@@ -405,6 +439,7 @@ class ProcurementInvestigationAgent:
                         continue
                     citation = _citation(
                         "search_documents",
+                        title=str(chunk.get("filename") or chunk.get("title") or "") or None,
                         source_id=str(chunk.get("chunk_id") or "") or None,
                         document_id=str(chunk.get("document_id") or "") or None,
                         page=chunk.get("page") if isinstance(chunk.get("page"), int) else None,

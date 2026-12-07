@@ -13,7 +13,8 @@ COPY shared/ /app/shared/
 COPY services/ /app/services/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-editable --package zellovest-ingestion-api
+    uv sync --locked --no-dev --no-editable \
+      --package zellovest-ingestion-api --package zellovest-workers
 
 EXPOSE 8003
 CMD ["uvicorn", "zellovest_ingestion.main:app", "--host", "0.0.0.0", "--port", "8003"]

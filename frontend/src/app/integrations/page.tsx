@@ -306,16 +306,23 @@ export default function IntegrationsPage() {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setBannerNotice({
         type: 'success',
-        message: `${providerLabel} connected! Initial background sync has been queued automatically, and scheduled syncs will keep your workspace up to date.`,
+        message:
+          providerParam === 'google-drive'
+            ? 'Google Drive connected. Click Full Load when you are ready to import files.'
+            : `${providerLabel} connected! Initial background sync has been queued automatically, and scheduled syncs will keep your workspace up to date.`,
       });
       // Clean up the URL query params without reloading
       window.history.replaceState({}, document.title, window.location.pathname);
       clearCachedIntegrationStatuses(tenantId);
       void checkStatus({ force: true });
     } else if (statusParam === 'error') {
+      const errorMessage =
+        messageParam === 'refresh_token_not_granted'
+          ? "Google did not grant offline access. Remove Zellovest from your Google Account's third-party access, then connect again"
+          : messageParam || 'unknown error';
       setBannerNotice({
         type: 'error',
-        message: `Failed to complete ${providerLabel} connection: ${messageParam || 'unknown error'}. Please try again.`,
+        message: `Failed to complete ${providerLabel} connection: ${errorMessage}. Please try again.`,
       });
       window.history.replaceState({}, document.title, window.location.pathname);
     }

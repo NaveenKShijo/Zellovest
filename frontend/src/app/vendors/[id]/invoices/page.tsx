@@ -18,7 +18,6 @@ export default function VendorInvoicesPage() {
 
   useEffect(() => {
     let active = true;
-    setLoading(true);
     api.documents.listByVendor(vendorId)
       .then((rows) => {
         if (active) setInvoices(rows.map(toVendorDocument).filter((document) => document.documentType === 'invoice'));

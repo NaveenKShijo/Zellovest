@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any
 
 import pytest
+import zellovest_agentic.agent.investigation as investigation_module
 from zellovest_agentic.agent.investigation import ProcurementInvestigationAgent
 from zellovest_agentic.mcp.client import McpHostError, McpIdentity, McpToolResult
 
@@ -50,6 +52,36 @@ class _FakePool:
         if isinstance(response, Exception):
             raise response
         return _tool_result(tool_name, response)
+
+
+@pytest.mark.asyncio
+async def test_investigation_timeout_is_reported_and_stops_waiting(monkeypatch):
+    """A stalled source yields a data gap and a progress event."""
+    class StalledPool:
+        """Represent a source that never returns."""
+
+        async def call_tool(self, *args, **kwargs):
+            """Wait until the investigation cancels the lookup."""
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(investigation_module, "_INVESTIGATION_CALL_TIMEOUT_SECONDS", 0.01)
+    events = []
+
+    async def progress(event):
+        """Collect the completed lookup status."""
+        events.append(event)
+
+    identity = McpIdentity(
+        tenant_id="investigation-test", actor_id=str(uuid.uuid4()),
+        role="procurement_member", correlation_id="test-correlation",
+    )
+    result = await ProcurementInvestigationAgent(StalledPool()).investigate(
+        str(uuid.uuid4()), identity, progress=progress,
+    )
+
+    assert result.data_gaps[0].code == "timeout"
+    assert events == [{"tool": "get_reconciliation_exception", "success": False}]
+    assert not result.confirmed_facts
 
 
 @pytest.mark.asyncio

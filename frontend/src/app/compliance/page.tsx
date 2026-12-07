@@ -209,13 +209,23 @@ export default function CompliancePage() {
 
   const handleLaunchInvestigation = (item: ReconciliationItem) => {
     notify.info(
-      'Investigation Agent Dispatched',
-      `Analyzing variance root cause for ${item.vendorName} (${item.invoiceNumber}) against ${item.contractNumber}.`
+      'Investigation started',
+      `The assistant is tracing ${item.invoiceNumber} against its contract, purchase order, and vendor history.`
     );
-    const prompt = encodeURIComponent(
-      `Investigate AP audit discrepancy on invoice ${item.invoiceNumber} from vendor ${item.vendorName}. Rule: ${item.ruleLabel}, Discrepancy Amount: $${item.discrepancyAmount}. Context: ${item.investigationReason}`
-    );
-    router.push(`/assistant?prompt=${prompt}`);
+    const params = new URLSearchParams({
+      prompt: (
+        `Investigate the ${item.ruleLabel} exception on invoice ${item.invoiceNumber} ` +
+        `from ${item.vendorName}. Explain the confirmed cause, compare it with the ` +
+        `purchase order and contract, identify any gaps or hypotheses, and recommend ` +
+        `what I should verify or ask the vendor. Do not approve or pay the invoice.`
+      ),
+      agentAction: 'investigate_reconciliation',
+      exceptionId: item.id,
+      vendorId: item.vendorId,
+      autoRun: '1',
+    });
+    if (item.contractId) params.set('contractId', item.contractId);
+    router.push(`/assistant?${params.toString()}`);
   };
 
   const handleAcknowledge = async (itemId: string) => {

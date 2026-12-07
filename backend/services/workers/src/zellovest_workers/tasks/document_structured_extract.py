@@ -62,6 +62,7 @@ JSON object with this exact shape:
 
 {{
   "invoice_number": "<string, required>",
+  "po_number": "<string or null, the purchase order reference printed on the invoice>",
   "invoice_date": "<ISO-8601 datetime, required>",
   "due_date": "<ISO-8601 datetime or null>",
   "currency": "<ISO currency code, default USD>",
@@ -83,6 +84,8 @@ JSON object with this exact shape:
 Rules:
 - All monetary values are plain numbers (no currency symbols).
 - invoice_number is the document's own number, not a PO number.
+- po_number is the referenced purchase order number, not the invoice number;
+  use null when no PO reference is printed.
 - If a line has no explicit quantity, use 1.
 - line_items.total should equal quantity × unit_price per line.
 - Omit unknown fields; do not invent line items that are not in the text.

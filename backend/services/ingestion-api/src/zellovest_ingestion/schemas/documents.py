@@ -336,6 +336,7 @@ class InvoiceReviewCommitRequest(BaseModel):
 
     invoice_number: str = Field(min_length=1, max_length=128)
     vendor_name: str = Field(min_length=1, max_length=256)
+    po_number: str | None = Field(default=None, max_length=128)
     invoice_date: date
     due_date: date | None = None
     currency: str = Field(default="USD", min_length=3, max_length=3)

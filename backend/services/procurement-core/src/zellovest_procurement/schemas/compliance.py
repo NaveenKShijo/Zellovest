@@ -112,6 +112,7 @@ class InvoiceTermMappingRequest(BaseModel):
     """Explicit, auditable invoice-to-contract line mapping."""
 
     contract_id: UUID
+    po_id: UUID | None = None
     line_mappings: list[InvoiceTermMappingItem] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -155,6 +156,10 @@ class InvoiceTermCandidatesResponse(BaseModel):
     invoice_date: str
     lines: list[dict[str, Any]]
     contracts: list[InvoiceContractCandidate]
+    purchase_orders: list[dict[str, Any]] = Field(default_factory=list)
+    selected_po_id: UUID | None = None
+    selected_contract_id: UUID | None = None
+    selected_mappings: dict[str, str] = Field(default_factory=dict)
 
 
 class InvoiceTermMappingResponse(BaseModel):

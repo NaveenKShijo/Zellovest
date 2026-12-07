@@ -2302,36 +2302,10 @@ def renew_expiring_drive_watches() -> dict[str, Any]:
                 if not needs_renewal:
                     continue
 
-                token = decrypt_token(
-                    row.encrypted_access_token,
-                    row.access_nonce,
-                    settings.credentials_encryption_key,
-                )
-                if is_integration_token_expired(row.token_expires_at) and row.encrypted_refresh_token:
-                    refresh_tok = decrypt_token(
-                        row.encrypted_refresh_token,
-                        row.refresh_nonce,
-                        settings.credentials_encryption_key,
-                    )
-                    if refresh_tok:
-                        refreshed = refresh_drive_access_token(
-                            settings.google_drive_token_url,
-                            client_id=settings.google_drive_client_id,
-                            client_secret=settings.google_drive_client_secret,
-                            refresh_token=refresh_tok,
-                        )
-                        token = refreshed.access_token
-                        access_nonce = generate_nonce()
-                        access_ct, _ = encrypt_token(
-                            token, settings.credentials_encryption_key, access_nonce
-                        )
-                        row.encrypted_access_token = access_ct
-                        row.access_nonce = access_nonce
-                        if refreshed.expires_in:
-                            row.token_expires_at = datetime.now(UTC) + timedelta(
-                                seconds=refreshed.expires_in
-                            )
-                        session.commit()
+                auth = _resolve_drive_auth(session, row.tenant_id, settings)
+                token = auth["token"]
+                if is_integration_token_expired(auth["expires_at"]):
+                    token = _refresh_drive_token(session, row.tenant_id, settings, auth)
 
                 client = GoogleDriveClient(access_token=token)
                 try:

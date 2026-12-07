@@ -253,6 +253,8 @@ services:
       - /app/shared/src
       - --reload-dir
       - /app/services/ingestion-api/src
+      - --reload-dir
+      - /app/services/procurement-core/src
       - --reload-delay
       - "0.5"
     healthcheck:

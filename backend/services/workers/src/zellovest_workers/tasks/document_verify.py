@@ -55,6 +55,7 @@ from zellovest_shared.contract_versioning import (
 )
 from zellovest_shared.db.session import get_sync_engine
 from zellovest_shared.logging_conf import get_logger
+from zellovest_shared.purchase_orders import normalize_purchase_order_number
 from zellovest_workers.celery_app import QUEUE_DOCUMENTS, celery_app
 from zellovest_workers.tasks.document_lifecycle import get_active_upload
 from zellovest_workers.tasks.document_review import mark_review_needed
@@ -565,6 +566,14 @@ def _upsert_invoice(
         )
     ).scalar_one_or_none()
     if existing is not None:
+        po_number = str(data.get("po_number") or "").strip()
+        if po_number and vendor_id is not None:
+            _link_invoice_to_purchase_order(
+                session,
+                invoice=existing,
+                vendor_id=vendor_id,
+                po_number=po_number,
+            )
         logger.info(
             "invoice_upsert_idempotent",
             tenant_id=tenant_id,
@@ -611,6 +620,7 @@ def _upsert_invoice(
     invoice_id = uuid.uuid4()
     now = datetime.now(UTC)
 
+    po_number = str(data.get("po_number") or "").strip()
     invoice = InvoiceRow(
         id=invoice_id,
         tenant_id=tenant_id,
@@ -624,12 +634,22 @@ def _upsert_invoice(
         tax_amount=float(data.get("tax_amount", 0) or 0),
         total_amount=float(data.get("total_amount", 0) or 0),
         status="pending",
+        extra={"po_number": po_number} if po_number else None,
     )
     session.add(invoice)
     session.flush()
 
+    if po_number and vendor_id is not None:
+        _link_invoice_to_purchase_order(
+            session,
+            invoice=invoice,
+            vendor_id=vendor_id,
+            po_number=po_number,
+        )
+
     header_prov = [
         ("invoice_number", data.get("invoice_number", "")),
+        ("po_number", data.get("po_number", "")),
         ("invoice_date", str(data.get("invoice_date", ""))),
         ("due_date", str(data.get("due_date", ""))),
         ("currency", data.get("currency", "")),
@@ -721,6 +741,7 @@ def _upsert_po(
         )
     ).scalar_one_or_none()
     if existing is not None:
+        _link_invoices_to_purchase_order(session, existing)
         logger.info(
             "po_upsert_idempotent",
             tenant_id=tenant_id,
@@ -748,6 +769,7 @@ def _upsert_po(
     )
     session.add(po)
     session.flush()
+    _link_invoices_to_purchase_order(session, po)
 
     header_prov = [
         ("po_number", data.get("po_number", "")),
@@ -824,6 +846,142 @@ def _upsert_po(
         )
 
     return po_id
+
+
+def _link_invoice_to_purchase_order(
+    session: Session,
+    *,
+    invoice: InvoiceRow,
+    vendor_id: uuid.UUID,
+    po_number: str,
+) -> bool:
+    """Attach an invoice to a unique same-vendor PO with the referenced number."""
+    normalized_number = normalize_purchase_order_number(po_number)
+    if not normalized_number:
+        return False
+    metadata = dict(invoice.extra or {})
+    previous_number = str(metadata.get("po_number") or "").strip()
+    previously_auto_linked = metadata.get("po_link_source") == "invoice_po_number"
+    if (
+        previously_auto_linked
+        and normalize_purchase_order_number(previous_number) != normalized_number
+    ):
+        previous_po = session.get(PORow, invoice.po_id) if invoice.po_id else None
+        if (
+            metadata.get("po_contract_link_source") == "invoice_po_number"
+            and previous_po is not None
+            and invoice.contract_id == previous_po.contract_id
+        ):
+            invoice.contract_id = None
+        invoice.po_id = None
+        invoice.reconciliation_status = "pending"
+        metadata.pop("po_link_source", None)
+        metadata.pop("po_contract_link_source", None)
+    metadata["po_number"] = po_number
+    candidates = session.execute(
+        select(PORow).where(
+            PORow.tenant_id == invoice.tenant_id,
+            PORow.vendor_id == vendor_id,
+        )
+    ).scalars().all()
+    matches = [
+        purchase_order
+        for purchase_order in candidates
+        if normalize_purchase_order_number(purchase_order.po_number) == normalized_number
+    ]
+    if len(matches) != 1:
+        if len(matches) > 1:
+            logger.warning(
+                "invoice_po_reference_ambiguous",
+                tenant_id=invoice.tenant_id,
+                invoice_id=str(invoice.id),
+                po_number=po_number,
+                match_count=len(matches),
+            )
+        if metadata.get("po_link_source") == "invoice_po_number":
+            previous_po = session.get(PORow, invoice.po_id) if invoice.po_id else None
+            if (
+                metadata.get("po_contract_link_source") == "invoice_po_number"
+                and previous_po is not None
+                and invoice.contract_id == previous_po.contract_id
+            ):
+                invoice.contract_id = None
+            invoice.po_id = None
+            invoice.reconciliation_status = "pending"
+            metadata.pop("po_link_source", None)
+            metadata.pop("po_contract_link_source", None)
+        invoice.extra = metadata
+        return False
+
+    purchase_order = matches[0]
+    if invoice.po_id != purchase_order.id:
+        invoice.reconciliation_status = "pending"
+    invoice.po_id = purchase_order.id
+    metadata["po_link_source"] = "invoice_po_number"
+    if invoice.contract_id is None and purchase_order.contract_id is not None:
+        invoice.contract_id = purchase_order.contract_id
+        metadata["po_contract_link_source"] = "invoice_po_number"
+    invoice.extra = metadata
+    logger.info(
+        "invoice_purchase_order_linked",
+        tenant_id=invoice.tenant_id,
+        invoice_id=str(invoice.id),
+        po_id=str(purchase_order.id),
+        po_number=purchase_order.po_number,
+    )
+    return True
+
+
+def _link_invoices_to_purchase_order(
+    session: Session,
+    purchase_order: PORow,
+) -> int:
+    """Link unmatched invoices whose PO references resolve uniquely for vendor."""
+    purchase_orders = session.execute(
+        select(PORow).where(
+            PORow.tenant_id == purchase_order.tenant_id,
+            PORow.vendor_id == purchase_order.vendor_id,
+        )
+    ).scalars().all()
+    orders_by_reference: dict[str, list[PORow]] = {}
+    for candidate in purchase_orders:
+        normalized_number = normalize_purchase_order_number(candidate.po_number)
+        if normalized_number:
+            orders_by_reference.setdefault(normalized_number, []).append(candidate)
+
+    invoices = session.execute(
+        select(InvoiceRow).where(
+            InvoiceRow.tenant_id == purchase_order.tenant_id,
+            InvoiceRow.vendor_id == purchase_order.vendor_id,
+            InvoiceRow.po_id.is_(None),
+        )
+    ).scalars().all()
+    linked_count = 0
+    for invoice in invoices:
+        metadata = dict(invoice.extra or {})
+        po_number = str(metadata.get("po_number") or "").strip()
+        normalized_number = normalize_purchase_order_number(po_number)
+        matches = orders_by_reference.get(normalized_number, [])
+        if len(matches) != 1 or matches[0].id != purchase_order.id:
+            continue
+        invoice.po_id = purchase_order.id
+        if invoice.contract_id is None and purchase_order.contract_id is not None:
+            invoice.contract_id = purchase_order.contract_id
+            metadata["po_contract_link_source"] = "invoice_po_number"
+        metadata["po_link_source"] = "invoice_po_number"
+        invoice.extra = metadata
+        invoice.reconciliation_status = "pending"
+        linked_count += 1
+
+    if linked_count:
+        logger.info(
+            "purchase_order_invoice_links_created",
+            tenant_id=purchase_order.tenant_id,
+            po_id=str(purchase_order.id),
+            po_number=purchase_order.po_number,
+            invoice_count=linked_count,
+        )
+    return linked_count
 
 
 def _insert_backdated_contract_version(
@@ -1851,6 +2009,54 @@ def verify_and_upsert(
                         tenant_id=tenant_id,
                         vendor_id=str(vendor_id),
                         error_class=type(exc).__name__,
+                    )
+        elif document_type == "purchase_order" and vendor_id is not None:
+            try:
+                from zellovest_workers.tasks.ap_audit import reconcile_vendor
+
+                task_result = reconcile_vendor.delay(
+                    tenant_id=tenant_id,
+                    vendor_id=str(vendor_id),
+                )
+                logger.info(
+                    "purchase_order_vendor_reconciliation_enqueued",
+                    tenant_id=tenant_id,
+                    vendor_id=str(vendor_id),
+                    po_id=str(entity_id),
+                    task_id=str(task_result.id),
+                )
+            except Exception as enqueue_error:
+                logger.warning(
+                    "purchase_order_vendor_reconciliation_enqueue_failed_"
+                    "running_synchronously",
+                    tenant_id=tenant_id,
+                    vendor_id=str(vendor_id),
+                    po_id=str(entity_id),
+                    error_class=type(enqueue_error).__name__,
+                )
+                try:
+                    from zellovest_workers.tasks.ap_audit import reconcile_invoice
+
+                    with Session(engine) as session:
+                        invoice_ids = session.execute(
+                            select(InvoiceRow.id).where(
+                                InvoiceRow.tenant_id == tenant_id,
+                                InvoiceRow.vendor_id == vendor_id,
+                            )
+                        ).scalars().all()
+                    for current_invoice_id in invoice_ids:
+                        reconcile_invoice(
+                            tenant_id,
+                            str(current_invoice_id),
+                            force=True,
+                        )
+                except Exception as sync_error:
+                    logger.error(
+                        "purchase_order_invoice_reconciliation_failed",
+                        tenant_id=tenant_id,
+                        vendor_id=str(vendor_id),
+                        po_id=str(entity_id),
+                        error_class=type(sync_error).__name__,
                     )
 
         logger.info(

@@ -32,7 +32,6 @@ export default function VendorDocumentsPage() {
 
   useEffect(() => {
     let active = true;
-    setLoading(true);
     api.documents.listByVendor(vendorId)
       .then((rows) => {
         if (!active) return;

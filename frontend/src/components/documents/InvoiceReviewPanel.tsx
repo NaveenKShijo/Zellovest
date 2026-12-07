@@ -7,6 +7,7 @@ import {
     InvoiceTermCandidatesResponse,
 } from '@/types';
 import { useApi } from '@/lib/api';
+import { useToast } from '@/contexts/ToastContext';
 import { invalidateDocumentDetail, invalidateDocumentLists } from '@/lib/documentDataCache';
 import { ExceptionDrawer } from './ExceptionDrawer';
 import { ReviewConfidenceChips } from './ReviewConfidenceChips';
@@ -21,6 +22,7 @@ type InvoiceLineForm = {
 
 type InvoiceForm = {
     invoice_number: string;
+    po_number: string;
     vendor_name: string;
     invoice_date: string;
     due_date: string;
@@ -95,6 +97,7 @@ function initializeForm(document: DocumentDetail): InvoiceForm {
 
     return {
         invoice_number: text(source.invoice_number),
+        po_number: text(source.po_number ?? reviewData.po_number),
         vendor_name: text(source.vendor_name || document.vendor_name),
         invoice_date: dateInput(source.invoice_date),
         due_date: dateInput(source.due_date),
@@ -182,6 +185,7 @@ function validateForm(form: InvoiceForm): string | null {
 function toRequest(form: InvoiceForm): InvoiceReviewCommitRequest {
     return {
         invoice_number: form.invoice_number.trim(),
+        po_number: form.po_number.trim() || null,
         vendor_name: form.vendor_name.trim(),
         invoice_date: form.invoice_date,
         due_date: form.due_date || null,
@@ -208,8 +212,10 @@ function CommercialTermMappingPanel({
     onMapped: () => void;
 }) {
     const api = useApi();
+    const { notify } = useToast();
     const [candidateData, setCandidateData] = useState<InvoiceTermCandidatesResponse | null>(null);
     const [contractId, setContractId] = useState('');
+    const [poId, setPoId] = useState('');
     const [termSelections, setTermSelections] = useState<Record<string, string>>({});
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -221,7 +227,9 @@ function CommercialTermMappingPanel({
             .then((data) => {
                 if (!active) return;
                 setCandidateData(data);
-                setContractId(data.contracts[0]?.contract_id ?? '');
+                setContractId(data.selected_contract_id ?? data.contracts[0]?.contract_id ?? '');
+                setPoId(data.selected_po_id ?? '');
+                setTermSelections(data.selected_mappings ?? {});
             })
             .catch((caught) => {
                 if (active) setError(caught instanceof Error ? caught.message : 'Unable to load contract terms.');
@@ -235,22 +243,32 @@ function CommercialTermMappingPanel({
     }, [api, invoiceId]);
 
     const selectedContract = candidateData?.contracts.find((contract) => contract.contract_id === contractId);
+    const purchaseOrders = candidateData?.purchase_orders;
+    const supportsPurchaseOrders = Array.isArray(purchaseOrders);
     const allLinesMapped = Boolean(
         candidateData?.lines.length && candidateData.lines.every((line) => termSelections[line.invoice_line_id])
     );
 
     const submitMappings = async () => {
-        if (!candidateData || !selectedContract || !allLinesMapped) return;
+        if (!candidateData || !selectedContract || !allLinesMapped || !supportsPurchaseOrders) return;
         setSaving(true);
         setError(null);
         try {
-            await api.compliance.mapTerms(invoiceId, {
+            const result = await api.compliance.mapTerms(invoiceId, {
                 contract_id: selectedContract.contract_id,
+                ...(poId ? { po_id: poId } : {}),
                 line_mappings: candidateData.lines.map((line) => ({
                     invoice_line_id: line.invoice_line_id,
                     contract_term_id: termSelections[line.invoice_line_id],
                 })),
             });
+            const auditStatus = result.reconciliation_status.replace(/_/g, ' ');
+            notify.success(
+                'Invoice mapping saved',
+                result.reconciliation_status === 'pending'
+                    ? 'The audit is queued and will update shortly.'
+                    : `The audit completed with status: ${auditStatus}.`
+            );
             onMapped();
         } catch (caught) {
             setError(caught instanceof Error ? caught.message : 'Unable to save contract mappings.');
@@ -286,6 +304,24 @@ function CommercialTermMappingPanel({
                             ))}
                         </select>
                     </label>
+                    {!supportsPurchaseOrders && (
+                        <p role="alert" style={{ margin: 0, color: 'var(--color-danger)', fontSize: '12px' }}>
+                            Purchase orders could not be loaded because the server needs to be updated. Refresh this page after the server restarts.
+                        </p>
+                    )}
+                    {supportsPurchaseOrders && purchaseOrders.length > 0 && (
+                        <label style={{ display: 'flex', flexDirection: 'column', gap: '5px', color: 'var(--text-secondary)', fontSize: '12px', fontWeight: 600 }}>
+                            Purchase order
+                            <select value={poId} onChange={(event) => setPoId(event.target.value)} style={inputStyle}>
+                                <option value="">No purchase order selected</option>
+                                {purchaseOrders.map((po) => (
+                                    <option key={po.id} value={po.id}>
+                                        {po.po_number} · {po.currency} {po.total_amount.toFixed(2)}
+                                    </option>
+                                ))}
+                            </select>
+                        </label>
+                    )}
                     {candidateData.lines.map((line) => (
                         <label key={line.invoice_line_id} style={{ display: 'flex', flexDirection: 'column', gap: '5px', color: 'var(--text-secondary)', fontSize: '12px', fontWeight: 600 }}>
                             Line {line.line_no}: {line.description}
@@ -308,7 +344,7 @@ function CommercialTermMappingPanel({
                     {error && <p role="alert" style={{ margin: 0, color: 'var(--color-danger)', fontSize: '12px' }}>{error}</p>}
                     <button
                         type="button"
-                        disabled={!allLinesMapped || saving}
+                        disabled={!allLinesMapped || saving || !supportsPurchaseOrders}
                         onClick={() => void submitMappings()}
                         style={{ alignSelf: 'flex-start', padding: '8px 12px', border: 0, borderRadius: 'var(--radius-sm)', background: 'var(--color-brand)', color: '#FFFFFF', fontSize: '12px', fontWeight: 700, cursor: allLinesMapped && !saving ? 'pointer' : 'not-allowed', opacity: allLinesMapped && !saving ? 1 : 0.55 }}
                     >
@@ -579,6 +615,12 @@ export function InvoiceReviewPanel({
                     <h3 style={{ margin: '0 0 12px', color: 'var(--text-primary)', fontSize: '13px' }}>Invoice header</h3>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '12px' }}>
                         <Field label="Invoice number" value={form.invoice_number} required onChange={(value) => updateForm('invoice_number', value)} />
+                        <Field
+                            label="Purchase order number (optional)"
+                            value={form.po_number}
+                            maxLength={128}
+                            onChange={(value) => updateForm('po_number', value)}
+                        />
                         <Field label="Vendor" value={form.vendor_name} required onChange={(value) => updateForm('vendor_name', value)} />
                         <Field label="Invoice date" type="date" value={form.invoice_date} required onChange={(value) => updateForm('invoice_date', value)} />
                         <Field label="Due date" type="date" value={form.due_date} onChange={(value) => updateForm('due_date', value)} />

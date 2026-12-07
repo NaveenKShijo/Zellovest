@@ -165,10 +165,21 @@ export default function RenewalsPage() {
   const isDossierOpen = activeModalRenewal !== null;
 
   const handleLaunchRenewalAgent = (renewal: UpcomingRenewal) => {
-    const prompt = encodeURIComponent(
-      `Help me prepare for the ${renewal.vendorName} renewal for contract ${renewal.contractNumber}. Review the notice deadline, utilization, invoice discrepancies and contractual price escalation terms, and cite supporting evidence.`
-    );
-    router.push(`/assistant?prompt=${prompt}&vendorId=${encodeURIComponent(renewal.vendorId)}`);
+    const params = new URLSearchParams({
+      prompt: (
+        `Prepare an evidence-backed renewal and negotiation brief for ${renewal.vendorName}, ` +
+        `contract ${renewal.contractNumber}. Cover the relationship timeline, renewal and ` +
+        `notice dates, current commercial terms and spend, utilization, invoice history, ` +
+        `documented service or performance issues, prior negotiation outcomes, strengths, ` +
+        `risks, and practical questions or actions for our procurement team. Clearly mark ` +
+        `anything that is not available in the records, and cite supporting sources.`
+      ),
+      agentAction: 'prepare_renewal',
+      vendorId: renewal.vendorId,
+      contractId: renewal.contractId,
+      autoRun: '1',
+    });
+    router.push(`/assistant?${params.toString()}`);
   };
 
   return (

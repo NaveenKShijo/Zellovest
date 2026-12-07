@@ -25,6 +25,16 @@ import { PromptPresets } from '@/components/assistant/PromptPresets';
 import { TelemetryChips } from '@/components/assistant/TelemetryChips';
 import styles from './assistant.module.css';
 
+interface AskActionContext {
+  vendorId?: string;
+  contractId?: string;
+  exceptionId?: string;
+  agentAction?: string;
+  startNewConversation?: boolean;
+}
+
+type AskFunction = (value: string, context?: AskActionContext) => Promise<void>;
+
 export default function AssistantPage() {
   return (
     <Suspense fallback={null}>
@@ -66,6 +76,8 @@ function AssistantContent() {
   const requestGeneration = useRef(0);
   const previewGeneration = useRef(0);
   const activeConversationRef = useRef<string | null>(null);
+  const autoRunKeyRef = useRef<string | null>(null);
+  const askRef = useRef<AskFunction | null>(null);
   const scopeChangedRef = useRef(false);
 
   // Document Inspection Modal State (@ exact page + bbox)
@@ -236,10 +248,19 @@ function AssistantContent() {
   };
 
   // 5. Ask Question via Real-Time SSE Streaming
-  const ask = async (value = question) => {
+  const ask = async (value = question, actionContext?: AskActionContext) => {
     const trimmed = value.trim();
     if (!trimmed || isAsking || isLoadingHistory) return;
     const generation = ++requestGeneration.current;
+
+    if (actionContext?.startNewConversation) {
+      setActiveConversationId(null);
+      activeConversationRef.current = null;
+      setMessages([]);
+      setHasOlderMessages(false);
+      setLoadedMessageCount(0);
+      scopeChangedRef.current = false;
+    }
 
     setQuestion('');
     nearBottomRef.current = true;
@@ -261,22 +282,39 @@ function AssistantContent() {
 
     const abortController = new AbortController();
     abortControllerRef.current = abortController;
+    let requestTimedOut = false;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timeoutId = setTimeout(() => {
+        requestTimedOut = true;
+        abortController.abort();
+        reject(new Error('The request took too long. Please try again.'));
+      }, 195_000);
+    });
 
     let accumulatedText = '';
     let currentIntent: string | null = null;
     let currentTools: ToolCall[] = [];
     let currentActions: ProposedAction[] = [];
-    let resolvedConversationId = activeConversationId;
+    let resolvedConversationId = actionContext?.startNewConversation
+      ? null
+      : activeConversationId;
+    const requestVendorId = actionContext?.vendorId ?? vendorId;
 
     try {
-      const response = await api.askAi.stream(
+      const response = await Promise.race([api.askAi.stream(
         trimmed,
         {
-          vendorId: vendorId || undefined,
-          vendorName: vendors.find((vendor) => vendor.id === vendorId)?.canonicalName,
-          conversationId: activeConversationId || undefined,
+          vendorId: requestVendorId || undefined,
+          vendorName: vendors.find((vendor) => vendor.id === requestVendorId)?.canonicalName,
+          contractId: actionContext?.contractId,
+          exceptionId: actionContext?.exceptionId,
+          agentAction: actionContext?.agentAction,
+          conversationId: actionContext?.startNewConversation
+            ? undefined
+            : activeConversationId || undefined,
           autoExecuteActions: false,
-          resetSubject: scopeChangedRef.current,
+          resetSubject: actionContext?.startNewConversation ? false : scopeChangedRef.current,
         },
         (event) => {
           if (generation !== requestGeneration.current) return;
@@ -309,7 +347,7 @@ function AssistantContent() {
           }
         },
         abortController.signal
-      );
+      ), deadline]);
 
       if (generation !== requestGeneration.current) return;
       resolvedConversationId = response.conversation_id;
@@ -357,11 +395,13 @@ function AssistantContent() {
       setMessages((current) => current.map((message) =>
         message.message_id === userMsgId ? { ...message, status: 'interrupted' } : message
       ));
-      if (abortController.signal.aborted) {
+      if (abortController.signal.aborted && !requestTimedOut) {
         notify.info('Response stopped', 'You can retry the question.');
         return;
       }
-      const message = error instanceof Error ? error.message : 'Could not answer this question.';
+      const message = requestTimedOut
+        ? 'The request took too long. Please try again. If you requested an action, check its status first.'
+        : error instanceof Error ? error.message : 'Could not answer this question.';
       setMessages((current) => [
         ...current,
         {
@@ -373,6 +413,7 @@ function AssistantContent() {
         },
       ]);
     } finally {
+      if (timeoutId) clearTimeout(timeoutId);
       if (generation === requestGeneration.current) {
         setIsAsking(false);
         setStreamingContent('');
@@ -381,6 +422,37 @@ function AssistantContent() {
       }
     }
   };
+
+  useEffect(() => {
+    askRef.current = ask;
+  }, [ask]);
+
+  const searchParamsKey = searchParams.toString();
+  useEffect(() => {
+    const params = new URLSearchParams(searchParamsKey);
+    if (params.get('autoRun') !== '1') {
+      autoRunKeyRef.current = null;
+      return;
+    }
+    const prompt = params.get('prompt')?.trim();
+    if (!prompt || isAsking || isLoadingHistory) return;
+
+    const actionContext: AskActionContext = {
+      vendorId: params.get('vendorId') || undefined,
+      contractId: params.get('contractId') || undefined,
+      exceptionId: params.get('exceptionId') || undefined,
+      agentAction: params.get('agentAction') || undefined,
+      startNewConversation: true,
+    };
+    const runKey = JSON.stringify({ prompt, ...actionContext });
+    if (autoRunKeyRef.current === runKey) return;
+    const timer = window.setTimeout(() => {
+      if (autoRunKeyRef.current === runKey) return;
+      autoRunKeyRef.current = runKey;
+      void askRef.current?.(prompt, actionContext);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [isAsking, isLoadingHistory, searchParamsKey]);
 
   const stopStreaming = () => {
     if (abortControllerRef.current) {

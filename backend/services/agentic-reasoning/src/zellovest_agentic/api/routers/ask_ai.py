@@ -210,15 +210,16 @@ async def ask_ai_stream(
     async def run() -> AgentAnswer:
         """Run the pipeline and always terminate the event stream."""
         try:
-            return await agent.answer(
-                question=body.question,
-                identity=identity,
-                context=body.context,
-                conversation_id=body.conversation_id,
-                user_id=current_user.id,
-                auto_execute_actions=body.auto_execute_actions,
-                emit=emit,
-            )
+            async with asyncio.timeout(180):
+                return await agent.answer(
+                    question=body.question,
+                    identity=identity,
+                    context=body.context,
+                    conversation_id=body.conversation_id,
+                    user_id=current_user.id,
+                    auto_execute_actions=body.auto_execute_actions,
+                    emit=emit,
+                )
         finally:
             await queue.put(None)
 
@@ -254,6 +255,20 @@ async def ask_ai_stream(
                 elif isinstance(exception, ConversationUnavailable):
                     yield sse({"type": "error", "code": "conversation_unavailable",
                                "message": "Conversation history is unavailable. Please try again."})
+                elif isinstance(exception, TimeoutError):
+                    logger.warning(
+                        "ask_ai_stream_timeout",
+                        request_id=request.state.request_id,
+                        tenant_id=tenant_id,
+                    )
+                    yield sse({
+                        "type": "error",
+                        "code": "timeout",
+                        "message": (
+                            "This request took too long. Please try again. "
+                            "If you requested an action, check its status before retrying."
+                        ),
+                    })
                 else:
                     logger.error(
                         "ask_ai_stream_failed",

@@ -28,7 +28,8 @@ from zellovest_shared.mcp_confirmation import mint_confirmation_token
 from zellovest_shared.mcp_contracts import ToolContract
 
 from zellovest_agentic.agent.conversation import ConversationStore, ConversationUnavailable
-from zellovest_agentic.agent.executor import ExecutionResult, PlanExecutor
+from zellovest_agentic.agent.executor import ExecutionResult, PlanExecutor, ToolOutcome
+from zellovest_agentic.agent.investigation import ProcurementInvestigationAgent
 from zellovest_agentic.agent.planner import (
     _extract_vendor_name,
     _history_memory,
@@ -41,7 +42,7 @@ from zellovest_agentic.agent.synthesizer import AnswerSynthesizer, SynthesizedAn
 from zellovest_agentic.config import AgenticReasoningSettings
 from zellovest_agentic.mcp.client import McpHostError, McpIdentity
 from zellovest_agentic.mcp.pool import McpPool
-from zellovest_agentic.mcp.registry import ToolValidationError
+from zellovest_agentic.mcp.registry import ToolRegistry, ToolValidationError
 from zellovest_agentic.schemas.ask_ai import (
     AnswerSections,
     Citation,
@@ -55,6 +56,28 @@ from zellovest_agentic.services.tracing import trace_span
 logger = get_logger(__name__)
 
 EmitFn = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+def _is_renewal_preparation_request(question: str) -> bool:
+    """Return whether a scoped question asks for a renewal decision brief."""
+    has_renewal_topic = re.search(r"\b(?:renew\w*|expir\w*)\b", question, re.I)
+    asks_for_preparation = re.search(
+        r"\b(?:prepar\w*|brief|negotiat\w*|leverage|strengths?|weakness\w*|"
+        r"strateg\w*|opportunit\w*|position)\b",
+        question,
+        re.I,
+    )
+    return bool(has_renewal_topic and asks_for_preparation)
+
+
+def _is_exception_investigation_request(question: str) -> bool:
+    """Return whether a question asks for an explanation or next step on an exception."""
+    return bool(re.search(
+        r"\b(?:why|reason|root cause|explain|investigat\w*|flagged|exception|"
+        r"discrepanc\w*|variance|reconcil\w*|resolve|corrected invoice|next steps?)\b",
+        question,
+        re.I,
+    ))
 
 
 async def _emit(emit: EmitFn | None, event: dict[str, Any]) -> None:
@@ -194,6 +217,255 @@ class AskAIAgent:
             enabled=settings.agent_conversation_persistence
         )
         self.executor = PlanExecutor(pool)
+        self.investigator = ProcurementInvestigationAgent(pool)
+
+    def _context_action_plan(
+        self,
+        action: str,
+        context: dict[str, Any],
+        registry: ToolRegistry,
+    ) -> Plan:
+        """Build a bounded read-only plan for a dashboard-triggered agent action."""
+
+        def valid_uuid(key: str) -> str | None:
+            """Return a canonical context UUID or None for malformed input."""
+            value = context.get(key)
+            if not value:
+                return None
+            try:
+                return str(uuid.UUID(str(value)))
+            except (TypeError, ValueError, AttributeError):
+                return None
+
+        vendor_id = valid_uuid("vendor_id")
+        contract_id = valid_uuid("contract_id")
+        vendor_name = str(context.get("vendor_name") or "")[:256]
+        topic = "renewal" if action == "prepare_renewal" else "exception"
+        memory: dict[str, str] = {"topic": topic}
+        if vendor_id:
+            memory["vendor_id"] = vendor_id
+        if vendor_name:
+            memory["vendor_name"] = vendor_name
+
+        if action == "investigate_reconciliation":
+            exception_id = valid_uuid("exception_id")
+            if not exception_id:
+                return Plan(
+                    intent="reconciliation_investigation",
+                    rationale="dashboard action needs a valid reconciliation exception",
+                    source="context_action",
+                    needs_clarification=(
+                        "I couldn't identify this reconciliation exception. Reopen it from "
+                        "the Accounts Payable reconciliation list and try again."
+                    ),
+                    extra={"conversation_memory": memory},
+                )
+            memory.update(reference_type="exception", reference_id=exception_id)
+            return Plan(
+                intent="reconciliation_investigation",
+                rationale="investigate a selected AP exception through linked tenant records",
+                source="context_action",
+                extra={"conversation_memory": memory},
+            )
+
+        if action != "prepare_renewal":
+            return Plan(intent="general_question", source="context_action")
+        if not vendor_id:
+            return Plan(
+                intent="renewal_preparation",
+                rationale="renewal preparation requires a tenant-scoped vendor",
+                source="context_action",
+                needs_clarification=(
+                    "Select the vendor from the renewal list so I can prepare a brief from "
+                    "its records."
+                ),
+                extra={"conversation_memory": memory},
+            )
+
+        if contract_id:
+            memory.update(reference_type="contract", reference_id=contract_id)
+        steps: list[PlanStep] = []
+
+        def add(tool: str, arguments: dict[str, Any], purpose: str) -> None:
+            """Append one available, validated read tool within the configured cap."""
+            if (
+                len(steps) >= self.settings.agent_max_plan_steps
+                or registry.get(tool) is None
+            ):
+                return
+            try:
+                validated = registry.validate(tool, arguments)
+            except ToolValidationError:
+                logger.info("renewal_brief_tool_not_available", tool=tool)
+                return
+            steps.append(PlanStep(tool, validated, purpose))
+
+        if contract_id:
+            add(
+                "get_contract",
+                {"contract_id": contract_id, "include_versions": True},
+                "current agreement, terms, and amendment lineage",
+            )
+        add(
+            "find_renewals",
+            {"vendor_id": vendor_id, "days_ahead": 730, "badge": "all", "limit": 50},
+            "renewal dates and contractual notice deadlines",
+        )
+        history_arguments: dict[str, Any] = {"vendor_id": vendor_id, "limit": 20}
+        if contract_id:
+            history_arguments["contract_id"] = contract_id
+        add(
+            "get_vendor_commercial_history",
+            history_arguments,
+            "prior invoices, card activity, and historical contract terms",
+        )
+        add(
+            "get_vendor_spend",
+            {"vendor_id": vendor_id},
+            "recorded vendor spend for commercial context",
+        )
+        add(
+            "get_license_usage",
+            {"vendor_id": vendor_id, "inactive_days": 30},
+            "measured usage and potential unused-seat leverage",
+        )
+        add(
+            "search_documents",
+            {
+                "vendor_id": vendor_id,
+                "query": (
+                    "renewal negotiation history, prior discounts, vendor performance, "
+                    "service issues, support, SLA incidents, service credits, and pricing"
+                ),
+                "limit": 8,
+            },
+            "source passages on vendor performance and prior negotiation context",
+        )
+        return Plan(
+            intent="renewal_preparation",
+            steps=tuple(steps),
+            rationale="prepare an evidence-backed renewal and negotiation brief",
+            source="context_action",
+            extra={"conversation_memory": memory, "scope_vendor_id": vendor_id},
+        )
+
+    async def _run_reconciliation_investigation(
+        self,
+        exception_id: str,
+        identity: McpIdentity,
+        emit: EmitFn | None = None,
+    ) -> ExecutionResult:
+        """Convert the bounded investigation report into synthesis evidence."""
+        registry = self.pool.registry_for(identity.role)
+
+        async def progress(event: dict[str, Any]) -> None:
+            """Stream each completed source lookup while the investigation runs."""
+            contract = registry.get(event["tool"])
+            await _emit(emit, {
+                "type": "tool",
+                "tool": event["tool"],
+                "server": contract.server if contract else None,
+                "risk_class": "read_only",
+                "success": event["success"],
+                "error": None,
+            })
+
+        report = await self.investigator.investigate(exception_id, identity, progress=progress)
+        execution = ExecutionResult()
+        tool_titles = {
+            "get_reconciliation_exception": "Reconciliation exception",
+            "compare_invoice_contract": "Invoice and contract comparison",
+            "get_vendor_commercial_history": "Vendor commercial history",
+            "search_documents": "Contract amendment",
+        }
+        finding_groups = (
+            ("fact", report.confirmed_facts, "structured"),
+            ("calculation", report.calculated_values, "calculation"),
+            ("hypothesis", report.possible_explanations, "structured"),
+            ("review", report.needs_human_review, "structured"),
+        )
+        findings_by_tool: dict[str, list[dict[str, str]]] = {}
+        evidence_index = 0
+        for category, findings, kind in finding_groups:
+            for finding in findings:
+                for citation in finding.citations:
+                    contract = registry.get(citation.tool)
+                    if contract is None:
+                        continue
+                    evidence_index += 1
+                    evidence_id = f"ev-{evidence_index}"
+                    title = citation.title or tool_titles.get(
+                        citation.tool, "Procurement record",
+                    )
+                    if citation.section:
+                        title = f"{title}: {citation.section}"[:300]
+                    is_document = bool(citation.document_id)
+                    evidence_kind = "document" if is_document else kind
+                    excerpt = (citation.excerpt or finding.statement).strip()[:1500]
+                    execution.evidence.append(
+                        EvidenceItem(
+                            evidence_id=evidence_id,
+                            kind=evidence_kind,
+                            title=title,
+                            tool=citation.tool,
+                            server=contract.server,
+                            source_id=citation.source_id,
+                            document_id=citation.document_id,
+                            page=citation.page,
+                            section=citation.section,
+                            excerpt=excerpt,
+                            source_context=(
+                                excerpt if is_document else finding.statement[:3200]
+                            ),
+                        )
+                    )
+                    findings_by_tool.setdefault(citation.tool, []).append(
+                        {
+                            "category": category,
+                            "statement": finding.statement[:1500],
+                        }
+                    )
+
+        for trace in report.tool_trace:
+            contract = registry.get(trace.tool)
+            server = contract.server if contract else None
+            execution.tool_calls.append(
+                ToolCall(
+                    tool=trace.tool,
+                    server=server,
+                    risk_class=contract.risk_class if contract else "read_only",
+                    success=trace.success,
+                    purpose="linked reconciliation investigation",
+                    result={"summary": trace.result_summary} if trace.result_summary else None,
+                )
+            )
+            if trace.success and contract:
+                execution.outcomes.append(
+                    ToolOutcome(
+                        tool=trace.tool,
+                        server=contract.server,
+                        risk_class=contract.risk_class,
+                        operation=contract.operation,
+                        purpose="linked reconciliation investigation findings",
+                        success=True,
+                        data={"findings": findings_by_tool.get(trace.tool, [])},
+                    )
+                )
+
+        for gap in report.data_gaps:
+            contract = registry.get(gap.tool)
+            execution.data_gaps.append(
+                DataGap(
+                    tool=gap.tool,
+                    server=contract.server if contract else None,
+                    code=gap.code,
+                    message=gap.message,
+                    retryable=gap.code in {
+                        "timeout", "unavailable", "integration_unavailable", "circuit_open",
+                    },
+                )
+            )
+        return execution
 
     async def _recover_contract_evidence(
         self, *, question: str, plan: Plan, execution: ExecutionResult, identity: McpIdentity,
@@ -357,6 +629,11 @@ class AskAIAgent:
         stage_timings: dict[str, int] = {}
         trace_id = uuid.uuid4().hex
         context_update = dict(context) if context is not None else None
+        requested_action = str(
+            context_update.pop("agent_action", "") if context_update else ""
+        ).strip()
+        if requested_action not in {"investigate_reconciliation", "prepare_renewal"}:
+            requested_action = ""
         reset_subject = bool(context_update and context_update.pop("reset_subject", False))
         if reset_subject and context_update is not None:
             for key in ("document_id", "contract_id", "invoice_id", "po_id", "exception_id"):
@@ -378,6 +655,18 @@ class AskAIAgent:
             effective_context = dict(stored_context)
             if reset_subject:
                 effective_context["_reset_subject"] = True
+            if (
+                not requested_action
+                and effective_context.get("exception_id")
+                and _is_exception_investigation_request(question)
+            ):
+                requested_action = "investigate_reconciliation"
+            if (
+                not requested_action
+                and effective_context.get("vendor_id")
+                and _is_renewal_preparation_request(question)
+            ):
+                requested_action = "prepare_renewal"
             await _emit(
                 emit,
                 {
@@ -436,19 +725,27 @@ class AskAIAgent:
                     "history_turns": len(history),
                 },
             ) as plan_span:
-                plan = await asyncio.to_thread(
-                    self.planner.plan,
-                    question=question,
-                    context=effective_context,
-                    history=history,
-                    registry=registry,
-                )
+                if requested_action:
+                    plan = self._context_action_plan(
+                        requested_action, effective_context, registry,
+                    )
+                else:
+                    plan = await asyncio.to_thread(
+                        self.planner.plan,
+                        question=question,
+                        context=effective_context,
+                        history=history,
+                        registry=registry,
+                    )
+                plan_tools = [step.tool for step in plan.steps]
+                if requested_action == "investigate_reconciliation":
+                    plan_tools = ["investigate_reconciliation"]
                 if plan_span:
                     plan_span.update(
                         metadata={
                             "intent": plan.intent,
                             "source": plan.source,
-                            "tools": [step.tool for step in plan.steps],
+                            "tools": plan_tools,
                         }
                     )
             stage_timings["planning_ms"] = int((time.perf_counter() - stage_started) * 1000)
@@ -458,7 +755,7 @@ class AskAIAgent:
                     "type": "plan",
                     "intent": plan.intent,
                     "source": plan.source,
-                    "tools": [step.tool for step in plan.steps],
+                    "tools": plan_tools,
                     "needs_clarification": plan.needs_clarification,
                 },
             )
@@ -470,15 +767,26 @@ class AskAIAgent:
                     "trace_id": trace_id,
                     "tenant_id": identity.tenant_id,
                     "intent": plan.intent,
-                    "steps": len(plan.steps),
+                    "steps": len(plan.steps) or int(
+                        requested_action == "investigate_reconciliation"
+                    ),
                 },
             ) as execution_span:
                 try:
-                    execution = await self.executor.execute(
-                        plan,
-                        identity,
-                        auto_execute_actions=auto_execute_actions,
-                    )
+                    if (
+                        requested_action == "investigate_reconciliation"
+                        and not plan.needs_clarification
+                    ):
+                        exception_id = str(effective_context.get("exception_id") or "")
+                        execution = await self._run_reconciliation_investigation(
+                            exception_id, identity, emit,
+                        )
+                    else:
+                        execution = await self.executor.execute(
+                            plan,
+                            identity,
+                            auto_execute_actions=auto_execute_actions,
+                        )
                     try:
                         await self._recover_contract_evidence(
                             question=question, plan=plan, execution=execution, identity=identity,
@@ -516,7 +824,9 @@ class AskAIAgent:
                         }
                     )
             stage_timings["execution_ms"] = int((time.perf_counter() - stage_started) * 1000)
-            for call in execution.tool_calls:
+            for call in (
+                [] if requested_action == "investigate_reconciliation" else execution.tool_calls
+            ):
                 await _emit(
                     emit,
                     {

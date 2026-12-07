@@ -618,6 +618,7 @@ export interface ContractReviewCommitResponse {
 export interface InvoiceReviewCommitRequest {
   invoice_number: string;
   vendor_name: string;
+  po_number: string | null;
   invoice_date: string;
   due_date: string | null;
   currency: string;
@@ -658,6 +659,10 @@ export interface InvoiceTermCandidate {
 export interface InvoiceTermCandidatesResponse {
   invoice_id: string;
   invoice_date: string;
+  selected_po_id: string | null;
+  selected_contract_id: string | null;
+  selected_mappings: Record<string, string>;
+  purchase_orders?: Array<{ id: string; po_number: string; currency: string; total_amount: number }>;
   lines: Array<{
     invoice_line_id: string;
     line_no: number;
@@ -677,6 +682,7 @@ export interface InvoiceTermCandidatesResponse {
 
 export interface InvoiceTermMappingRequest {
   contract_id: string;
+  po_id?: string;
   line_mappings: Array<{
     invoice_line_id: string;
     contract_term_id: string;

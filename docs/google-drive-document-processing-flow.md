@@ -681,7 +681,10 @@ The task writes the appropriate canonical record:
 
 Successful persistence changes the document status to `extracted`. The task
 also queues a refreshed RAG indexing task after vendor resolution. Invoice
-upserts enqueue AP reconciliation on the analytics queue.
+upserts enqueue AP reconciliation on the analytics queue. Invoice extraction
+also captures a printed PO reference; PO upserts link matching same-vendor,
+same-tenant invoices and enqueue reconciliation again, so document arrival
+order does not affect the final PO audit result.
 
 If verification, vendor resolution, contract lineage, or upsert cannot safely
 complete, the document is left in a review-needed path rather than silently

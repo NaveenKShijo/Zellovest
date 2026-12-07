@@ -18,11 +18,34 @@ QUEUE_INGESTION = "ingestion_tasks"
 QUEUE_DOCUMENTS = "document_tasks"
 QUEUE_ANALYTICS = "analytics_tasks"
 
+TASK_MODULES = tuple(
+    f"zellovest_workers.tasks.{name}"
+    for name in (
+        "ap_audit",
+        "decision_packets",
+        "document_classify",
+        "document_index",
+        "document_ocr",
+        "document_promote",
+        "document_structured_extract",
+        "document_verify",
+        "ingestion",
+        "maintenance",
+        "maverick_spend",
+        "ml_ops",
+        "renewal_reminders",
+        "seat_forecasting",
+        "synthetic_product_forecasting",
+        "zombie_license",
+    )
+)
+
 
 def make_celery(broker_url: str = "redis://localhost:6379/0") -> Celery:
     """Build the Celery app with JSON serialization and bounded retries."""
     app = Celery("zellovest.workers", broker=broker_url, backend=broker_url)
     app.conf.update(
+        imports=TASK_MODULES,
         task_serializer="json",
         result_serializer="json",
         accept_content=["json"],
@@ -108,6 +131,3 @@ def make_celery(broker_url: str = "redis://localhost:6379/0") -> Celery:
 
 
 celery_app = make_celery(os.getenv("REDIS_URL", "redis://localhost:6379/0"))
-
-# Import tasks so workers register them (must stay at bottom).
-import zellovest_workers.tasks  # noqa: F401, E402

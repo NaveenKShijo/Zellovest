@@ -28,7 +28,7 @@ from zellovest_shared.schemas.integrations import (
     DisconnectRequest,
     DisconnectResponse,
 )
-from zellovest_shared.security.crypto import encrypt_token, generate_nonce
+from zellovest_shared.security.crypto import decrypt_token, encrypt_token, generate_nonce
 from zellovest_shared.security.oauth_state import consume_state, create_state
 
 from zellovest_ingestion.api.deps import get_app_settings, get_db_session, get_redis_client
@@ -190,12 +190,70 @@ async def callback(
 
     now = datetime.now(UTC)
     expires_at = now + timedelta(seconds=tokens.expires_in) if tokens.expires_in else None
-    # Each token gets its own fresh nonce; both are stored (migration 0009)
-    # so access renewal via the refresh token keeps working.
+    # Google may omit a refresh token when the user authorizes this app again.
+    # Preserve the existing grant in that case; never replace a usable refresh
+    # token with an encrypted empty string.
     key = settings.credentials_encryption_key
+    refresh_token = (tokens.refresh_token or "").strip()
+    if not refresh_token:
+        existing_result = await session.execute(
+            select(TenantIntegration).where(
+                TenantIntegration.tenant_id == tenant_id,
+                TenantIntegration.provider == DRIVE_PROVIDER,
+            )
+        )
+        existing_integration = existing_result.scalar_one_or_none()
+        existing_refresh_token = ""
+        if (
+            existing_integration is not None
+            and existing_integration.encrypted_refresh_token
+            and existing_integration.refresh_nonce
+        ):
+            try:
+                existing_refresh_token = decrypt_token(
+                    existing_integration.encrypted_refresh_token,
+                    existing_integration.refresh_nonce,
+                    key,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "drive_oauth_existing_refresh_token_unreadable",
+                    tenant_id=tenant_id,
+                    error_class=type(exc).__name__,
+                )
+
+        if existing_refresh_token.strip() and existing_integration is not None:
+            refresh_ct = existing_integration.encrypted_refresh_token
+            refresh_nonce = existing_integration.refresh_nonce
+            refresh_token_persisted = True
+        else:
+            logger.warning(
+                "drive_oauth_callback_refresh_token_missing",
+                tenant_id=tenant_id,
+            )
+            if is_browser_request:
+                return RedirectResponse(
+                    url=(
+                        f"{settings.frontend_url}/integrations?status=error&"
+                        "message=refresh_token_not_granted"
+                    ),
+                    status_code=302,
+                )
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "Google did not grant offline access. Remove Zellovest from "
+                    "your Google Account's third-party access, then connect again."
+                ),
+            )
+    else:
+        refresh_ct, refresh_nonce = encrypt_token(refresh_token, key)
+        refresh_token_persisted = True
+
+    # Each token gets its own nonce (migration 0009), so the worker can
+    # decrypt both credentials independently when renewing an access token.
     access_nonce = generate_nonce()
     access_ct, _ = encrypt_token(tokens.access_token, key, access_nonce)
-    refresh_ct, refresh_nonce = encrypt_token(tokens.refresh_token or "", key)
     await aupsert_integration(
         session,
         tenant_id=tenant_id,
@@ -219,7 +277,8 @@ async def callback(
         "drive_oauth_callback_stored",
         tenant_id=tenant_id,
         scopes=tokens.scopes,
-        refresh_token_received=bool(tokens.refresh_token),
+        refresh_token_received=bool((tokens.refresh_token or "").strip()),
+        refresh_token_persisted=refresh_token_persisted,
     )
 
     # Best-effort push-channel setup so Drive change events arrive at
@@ -231,18 +290,6 @@ async def callback(
         webhook_callback_url=settings.google_drive_webhook_callback_url,
         webhook_token=settings.google_drive_webhook_token or None,
     )
-
-    try:
-        from zellovest_ingestion.services.sync_dispatcher import dispatch_drive_sync
-
-        await dispatch_drive_sync(session, tenant_id=tenant_id, full_sync=True)
-        await session.commit()
-    except Exception as sync_exc:
-        logger.warning(
-            "drive_initial_sync_skipped",
-            tenant_id=tenant_id,
-            error_class=type(sync_exc).__name__,
-        )
 
     if is_browser_request:
         return RedirectResponse(

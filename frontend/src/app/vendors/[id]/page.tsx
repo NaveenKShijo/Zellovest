@@ -70,8 +70,6 @@ export default function VendorDetailPage() {
 
   useEffect(() => {
     let active = true;
-    setError(null);
-    setIsLoading(true);
     api.vendors.get(vendorId)
       .then((data) => { if (active) setVendor(data); })
       .catch((err) => {
@@ -80,7 +78,6 @@ export default function VendorDetailPage() {
       })
       .finally(() => { if (active) setIsLoading(false); });
 
-    setDocumentsLoading(true);
     api.documents.listByVendor(vendorId)
       .then((rows) => { if (active) setDocuments(rows.map(toVendorDocument)); })
       .catch((err) => {
@@ -89,7 +86,6 @@ export default function VendorDetailPage() {
       })
       .finally(() => { if (active) setDocumentsLoading(false); });
 
-    setContractsLoading(true);
     api.contracts.listByVendor(vendorId)
       .then((rows) => { if (active) setContracts(rows.map(toContract)); })
       .catch((err) => {

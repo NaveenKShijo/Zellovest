@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from zellovest_shared.logging_conf import get_logger
@@ -71,6 +72,17 @@ Hard rules:
     paid spend. If terms are incomplete or commitment_available is false, say so.
     Terms have an as-of date; do not describe them as historical without evidence.
 12. If a result is marked partial, do not present its product list as complete.
+13. For intent renewal_preparation, write a decision brief covering the renewal
+    timeline, recorded commercial position, usage, documented history, and practical
+    next steps. Present negotiation leverage only when supported by evidence. If
+    vendor performance or prior negotiation records are missing, say they were not
+    found; do not infer good or poor performance from invoice data alone. For a
+    relationship duration, use the recorded contract start date and as_of_date, and
+    call it the recorded contract history rather than the full vendor relationship.
+14. For intent reconciliation_investigation, explain which field triggered the flag,
+    compare billed and expected values when available, and separate confirmed causes
+    from hypotheses. Recommend specific procurement review steps and, when supported,
+    a question to ask the vendor. Never approve or pay an invoice.
 
 Return one JSON object:
 {
@@ -173,9 +185,23 @@ def _structured_facts(item: EvidenceItem) -> list[str]:
     try:
         data = json.loads(item.source_context or item.excerpt)
     except (TypeError, ValueError):
+        if item.tool in {
+            "get_reconciliation_exception",
+            "compare_invoice_contract",
+            "get_vendor_commercial_history",
+        }:
+            return [item.excerpt[:1000]]
         return []
     if not isinstance(data, dict):
         return []
+
+    investigation_findings = data.get("findings")
+    if isinstance(investigation_findings, list):
+        return [
+            str(finding["statement"])[:1000]
+            for finding in investigation_findings
+            if isinstance(finding, dict) and finding.get("statement")
+        ]
 
     if item.tool == "get_vendor":
         vendor = data.get("vendor") if isinstance(data.get("vendor"), dict) else {}
@@ -200,6 +226,20 @@ def _structured_facts(item: EvidenceItem) -> list[str]:
         total = data.get("total_spend")
         if total is not None:
             return [f"Vendor spend: {currency} {total}".strip()]
+
+    if item.tool == "get_vendor_commercial_history":
+        history_counts = [
+            f"{len(data.get(key, []))} {label}"
+            for key, label in (
+                ("invoices", "historical invoices"),
+                ("card_transactions", "vendor-linked card transactions"),
+                ("contract_versions", "contract versions"),
+                ("term_history", "versioned commercial terms"),
+            )
+            if isinstance(data.get(key), list)
+        ]
+        if history_counts:
+            return ["Commercial history records: " + ", ".join(history_counts)]
 
     if item.tool == "get_contract":
         contract = data.get("contract") if isinstance(data.get("contract"), dict) else {}
@@ -233,13 +273,36 @@ def _structured_facts(item: EvidenceItem) -> list[str]:
         selected = [(key, label) for key, label in (
             ("purchased_seats", "purchased seats"), ("assigned_seats", "assigned seats"),
             ("active_seats", "active seats"), ("inactive_seats", "inactive seats"),
-            ("utilization_rate", "utilization"),
+            ("utilization_pct", "utilization"), ("utilization_rate", "utilization"),
+            ("recoverable_annual_spend", "potential recoverable annual spend"),
         ) if data.get(key) is not None]
         if selected:
             details = ", ".join(
                 f"{label} {data[key]}" for key, label in selected
             )
             return ["License usage: " + details]
+
+    if item.tool == "find_renewals":
+        renewals = data.get("renewals") if isinstance(data.get("renewals"), list) else []
+        if not renewals:
+            return ["No upcoming renewal record was returned for this scope."]
+        facts = []
+        for renewal in renewals[:3]:
+            if not isinstance(renewal, dict):
+                continue
+            details = []
+            for key, label in (
+                ("contract_number", "contract"),
+                ("renewal_date", "renewal"),
+                ("notice_deadline_date", "notice deadline"),
+                ("days_until_notice_deadline", "days until notice deadline"),
+                ("auto_renew", "auto-renew"),
+            ):
+                if renewal.get(key) is not None:
+                    details.append(f"{label}: {renewal[key]}")
+            if details:
+                facts.append("Renewal record: " + "; ".join(details))
+        return facts
 
     return []
 
@@ -271,6 +334,10 @@ def _evidence_payload(
         fair_share = evidence_remaining // (len(ordered_evidence) - index)
         excerpt_budget = min(500, max(0, fair_share // 4))
         passage_budget = min(3200, max(0, fair_share - excerpt_budget - 350))
+        structured_excerpt = "; ".join(_structured_facts(item))
+        excerpt = item.excerpt if item.kind == "document" else (
+            structured_excerpt or item.excerpt
+        )
         evidence = {
             "evidence_id": item.evidence_id,
             "kind": item.kind,
@@ -279,8 +346,7 @@ def _evidence_payload(
             "chunk_id": item.chunk_id,
             "page": item.page,
             "section": item.section,
-            "excerpt": (("; ".join(_structured_facts(item)) if item.kind != "document"
-                         else item.excerpt) or "")[:excerpt_budget],
+            "excerpt": (excerpt or "")[:excerpt_budget],
             "passage": ((item.source_context or "")[:passage_budget] or None)
                        if item.kind == "document" else None,
             "as_of": item.as_of,
@@ -358,7 +424,7 @@ def _citation_for(item: EvidenceItem) -> Citation:
         source_id = item.source_id or item.evidence_id
     excerpt = item.excerpt
     if item.kind in {"structured", "calculation"}:
-        excerpt = "; ".join(_structured_facts(item)) or item.title
+        excerpt = "; ".join(_structured_facts(item)) or item.excerpt or item.title
     return Citation(
         source_type=source_type,
         source_id=str(source_id),
@@ -487,6 +553,7 @@ class AnswerSynthesizer:
             "question": question,
             "intent": plan.intent,
             "plan_rationale": plan.rationale,
+            "as_of_date": datetime.now(UTC).date().isoformat(),
             "recent_history": history or [],
             "tool_evidence": observations,
             "unavailable_data": gaps,

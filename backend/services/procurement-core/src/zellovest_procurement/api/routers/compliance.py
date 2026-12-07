@@ -7,6 +7,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -710,9 +711,25 @@ async def get_invoice_term_candidates(
                 ],
             }
         )
+    purchase_orders = (
+        await session.scalars(
+            select(PurchaseOrderRow).where(
+                PurchaseOrderRow.tenant_id == active_tenant,
+                PurchaseOrderRow.vendor_id == invoice.vendor_id,
+            ).order_by(PurchaseOrderRow.po_number)
+        )
+    ).all()
     return InvoiceTermCandidatesResponse(
         invoice_id=invoice.id,
         invoice_date=invoice_date.isoformat(),
+        purchase_orders=[
+            {"id": str(po.id), "po_number": po.po_number, "currency": po.currency,
+             "total_amount": float(po.total_amount)}
+            for po in purchase_orders
+        ],
+        selected_po_id=invoice.po_id,
+        selected_contract_id=invoice.contract_id,
+        selected_mappings=invoice_metadata.get("commercial_term_mappings") or {},
         lines=[
             {
                 "invoice_line_id": line.id,
@@ -770,13 +787,20 @@ async def map_invoice_terms(
             status_code=status.HTTP_409_CONFLICT,
             detail="The invoice already has a verified agreement link; update that link before mapping terms.",
         )
-    if invoice.po_id is not None:
+    chosen_po_id = body.po_id or invoice.po_id
+    if chosen_po_id is not None:
         po = await session.scalar(
             select(PurchaseOrderRow).where(
-                PurchaseOrderRow.id == invoice.po_id,
+                PurchaseOrderRow.id == chosen_po_id,
                 PurchaseOrderRow.tenant_id == active_tenant,
+                PurchaseOrderRow.vendor_id == invoice.vendor_id,
             )
         )
+        if po is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Selected purchase order does not belong to this invoice vendor.",
+            )
         if po is not None and po.contract_id is not None and po.contract_id != contract.id:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -829,6 +853,10 @@ async def map_invoice_terms(
     reviewer_id = str(user.id) if user else None
     reviewed_at = datetime.now(UTC)
     metadata["commercial_term_mappings"] = line_mappings
+    if body.po_id is not None:
+        invoice.po_id = body.po_id
+        metadata["po_link_source"] = "reviewer"
+        metadata.pop("po_contract_link_source", None)
     metadata["contract_link_source"] = "reviewer"
     metadata["commercial_mapping_review"] = {
         "contract_id": str(contract.id),
@@ -861,7 +889,7 @@ async def map_invoice_terms(
                     {
                         "status": "committed",
                         "commercial_match_required": True,
-                        "reason": "Reviewer mapping saved; reconciliation is queued.",
+                        "reason": "Reviewer mapping saved; reconciliation is in progress.",
                         "commercial_mapping_reviewed_at": reviewed_at.isoformat(),
                         "commercial_mapping_reviewer_id": reviewer_id,
                     }
@@ -870,31 +898,40 @@ async def map_invoice_terms(
     await session.commit()
 
     task_id: str | None = None
-    reconciliation_status = "pending"
     try:
         from zellovest_workers.tasks.ap_audit import reconcile_invoice
 
-        task = reconcile_invoice.delay(active_tenant, str(invoice.id))
-        task_id = str(task.id)
-    except Exception as enqueue_error:
-        logger.warning(
-            "invoice_term_mapping_enqueue_failed_running_synchronously",
-            tenant_id=active_tenant,
-            invoice_id=str(invoice.id),
-            error_class=type(enqueue_error).__name__,
+        result = await run_in_threadpool(
+            reconcile_invoice, active_tenant, str(invoice.id), force=True
         )
-        from zellovest_workers.tasks.ap_audit import reconcile_invoice
-
-        result = reconcile_invoice(active_tenant, str(invoice.id))
         reconciliation_status = result.get(
             "reconciliation_status", result.get("status", "failed")
         )
-        logger.info(
-            "invoice_term_mapping_reconciled_synchronously",
+    except Exception as reconciliation_error:
+        logger.exception(
+            "invoice_term_mapping_audit_failed",
             tenant_id=active_tenant,
             invoice_id=str(invoice.id),
-            status=result.get("status"),
+            error_class=type(reconciliation_error).__name__,
         )
+        if invoice.document_id is not None:
+            document = await session.get(DocumentRow, invoice.document_id)
+            if document is not None and document.upload_id is not None:
+                artifact = await session.scalar(
+                    select(ExtractionArtifact).where(
+                        ExtractionArtifact.upload_id == document.upload_id,
+                        ExtractionArtifact.tenant_id == active_tenant,
+                    )
+                )
+                if artifact is not None:
+                    review_data = dict(artifact.review_data or {})
+                    review_data["reason"] = "Mapping saved, but the audit failed. Retry the audit."
+                    artifact.review_data = review_data
+                    await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Mapping was saved, but the audit failed. Retry or contact support.",
+        ) from reconciliation_error
     logger.info(
         "invoice_term_mapping_saved",
         tenant_id=active_tenant,
@@ -903,6 +940,7 @@ async def map_invoice_terms(
         reviewer_id=reviewer_id,
         mapping_count=len(body.line_mappings),
         task_id=task_id,
+        reconciliation_status=reconciliation_status,
     )
     return InvoiceTermMappingResponse(
         invoice_id=invoice.id,

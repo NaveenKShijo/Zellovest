@@ -48,7 +48,7 @@ from zellovest_shared.pricing import (
 from zellovest_workers.celery_app import QUEUE_ANALYTICS, celery_app
 
 logger = get_logger(__name__)
-_RULE_VERSION = "ap-reconcile-v2"
+_RULE_VERSION = "ap-reconcile-v3"
 _RULES = (
     "date",
     "purchase_order",
@@ -88,6 +88,16 @@ def _same_product(invoice_line: InvoiceLineRow, term: ContractTermRow) -> bool:
     return bool(_text(invoice_line.description)) and _text(invoice_line.description) == _text(
         term.description
     )
+
+
+def _reviewer_selected_term(
+    active_rows: list[tuple[ContractTermRow, ContractVersionRow, ContractRow]],
+    mapping_id: str | None,
+) -> tuple[ContractTermRow, ContractVersionRow, ContractRow] | None:
+    """Resolve a reviewer mapping only among effective terms in the selected agreement."""
+    return next(
+        (row for row in active_rows if str(row[0].id) == str(mapping_id)), None
+    ) if mapping_id else None
 
 
 def _within_quantity(term: ContractTermRow, quantity: Decimal) -> bool:
@@ -845,9 +855,15 @@ def _run_reconciliation(tenant_id: str, invoice_id: str, *, force: bool) -> dict
                 _set_rule(rule_results, "price", "requires_review", f"Line {line.line_no} spans multiple agreements.")
                 _set_rule(rule_results, "quantity", "requires_review", f"Line {line.line_no} spans multiple agreements.")
                 continue
-            selected = next(
-                (row for row in effective_rows if str(row[0].id) == str(mapping_id)), None
-            ) if mapping_id else None
+            selected = _reviewer_selected_term(active_rows, mapping_id)
+            if mapping_id and selected is None:
+                review_reason = review_reason or (
+                    f"The selected term for invoice line {line.line_no} is no longer "
+                    "effective or belongs to another agreement; select a new term."
+                )
+                _set_rule(rule_results, "price", "requires_review", review_reason)
+                _set_rule(rule_results, "quantity", "requires_review", review_reason)
+                continue
             in_range = [row for row in effective_rows if _within_quantity(row[0], quantity)]
             if selected is None and len(in_range) == 1:
                 selected = in_range[0]
