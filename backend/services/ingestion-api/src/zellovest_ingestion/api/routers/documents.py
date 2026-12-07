@@ -57,7 +57,12 @@ from zellovest_ingestion.schemas.documents import (
 )
 from zellovest_ingestion.schemas.uploads import DEFAULT_TENANT_ID
 from zellovest_shared.db.core import Vendor
-from zellovest_shared.db.intelligence import DecisionPacket, ReconciliationException
+from zellovest_shared.db.intelligence import (
+    ContractProductProfile,
+    DecisionPacket,
+    MaverickAlert,
+    ReconciliationException,
+)
 from zellovest_shared.db.models import (
     Contract as ContractRow,
     ContractChangeType,
@@ -1091,10 +1096,10 @@ async def _delete_document_cascade(
 
     1. Loads the structured documents and every derived ledger row.
     2. Detaches shared records that must survive (invoices/POS still linked to
-       a deleted purchase order or contract, child contract versions, and
-       contract lines that still have terms in surviving versions).
-    3. Deletes reconciliation exceptions, then the derived children, then the
-       parents, and finally the structured document rows.
+       a deleted purchase order or contract, Maverick alerts, child contract
+       versions, and contract lines with terms in surviving versions).
+    3. Deletes reconciliation exceptions and derived product profiles, then
+       the remaining children, parents, and structured document rows.
 
     Args:
         session: Active async database session for the request transaction.
@@ -1232,6 +1237,10 @@ async def _delete_document_cascade(
         ContractTermsVersionRow.amendment_document_id.in_(document_ids)
     )
     clauses = list(term_delete_clauses)
+    term_ids_to_delete = select(ContractTermsVersionRow.id).where(
+        ContractTermsVersionRow.tenant_id == tenant_id,
+        or_(*clauses),
+    )
     term_line_ids = set(
         (
             await session.execute(
@@ -1300,12 +1309,8 @@ async def _delete_document_cascade(
             ReconciliationException.contract_version_id.in_(deleted_version_ids)
         )
     if clauses:
-        term_ids_subquery = select(ContractTermsVersionRow.id).where(
-            ContractTermsVersionRow.tenant_id == tenant_id,
-            or_(*clauses),
-        )
         exception_clauses.append(
-            ReconciliationException.contract_term_id.in_(term_ids_subquery)
+            ReconciliationException.contract_term_id.in_(term_ids_to_delete)
         )
 
     # Detach shared ledger records and re-link survivor rows before deleting
@@ -1335,6 +1340,27 @@ async def _delete_document_cascade(
                 PurchaseOrderRow.contract_id.in_(contract_ids_to_delete),
             )
             .values(contract_id=None)
+        )
+        # Alerts remain useful as transaction review records after their
+        # supporting contract is removed, but must not retain invalid FK links.
+        await session.execute(
+            update(MaverickAlert)
+            .where(
+                MaverickAlert.tenant_id == tenant_id,
+                MaverickAlert.overlap_contract_id.in_(contract_ids_to_delete),
+            )
+            .values(overlap_contract_id=None, overlap_contract_term_id=None)
+        )
+    if clauses:
+        # A surviving contract can lose an old amendment term while its spend
+        # alert remains valid. Clear only that now-stale term association.
+        await session.execute(
+            update(MaverickAlert)
+            .where(
+                MaverickAlert.tenant_id == tenant_id,
+                MaverickAlert.overlap_contract_term_id.in_(term_ids_to_delete),
+            )
+            .values(overlap_contract_term_id=None)
         )
     for contract in contracts:
         if (
@@ -1428,6 +1454,23 @@ async def _delete_document_cascade(
                 DecisionPacket.entity_id.in_(contract_ids),
             )
         )
+    profile_delete_clauses = [
+        ContractProductProfile.contract_term_id.in_(term_ids_to_delete)
+    ]
+    if line_ids_to_delete:
+        profile_delete_clauses.append(
+            ContractProductProfile.contract_line_id.in_(line_ids_to_delete)
+        )
+    if contract_ids_to_delete:
+        profile_delete_clauses.append(
+            ContractProductProfile.contract_id.in_(contract_ids_to_delete)
+        )
+    await session.execute(
+        delete(ContractProductProfile).where(
+            ContractProductProfile.tenant_id == tenant_id,
+            or_(*profile_delete_clauses),
+        )
+    )
     await session.execute(
         delete(ContractTermsVersionRow).where(
             ContractTermsVersionRow.tenant_id == tenant_id,
@@ -1928,45 +1971,54 @@ async def delete_document(
     tenant_id = lease.tenant_id
     upload_id = lease.id
     user_id = str(getattr(user, "id", ""))
-    if getattr(lease, "deletion_requested_at", None) is None:
-        lease.deletion_requested_at = datetime.now(UTC)
-        artifact = (
-            await session.execute(
-                select(ExtractionArtifact).where(
-                    ExtractionArtifact.upload_id == lease.id,
-                    ExtractionArtifact.tenant_id == tenant_id,
-                )
-            )
-        ).scalar_one_or_none()
-        structured_ids, gcs_keys = await _delete_document_cascade(
-            session,
-            lease=lease,
-            artifact=artifact,
-            preserve_upload_row=True,
-        )
-        lease.deletion_cleanup_gcs_keys = sorted(gcs_keys)
-        lease.deletion_cleanup_document_ids = [str(value) for value in structured_ids]
-        refresh_contract_products = bool(
-            getattr(lease, "deletion_refresh_contract_products", False)
-        )
-    else:
-        gcs_keys = set(lease.deletion_cleanup_gcs_keys or [])
-        gcs_keys.add(lease.gcs_key)
-        gcs_keys.add(f"artifacts/{tenant_id}/{lease.id}/extraction.json")
-        structured_ids = [
-            uuid.UUID(value) for value in (lease.deletion_cleanup_document_ids or [])
-        ]
-        refresh_contract_products = lease.deletion_refresh_contract_products
-
     try:
+        if getattr(lease, "deletion_requested_at", None) is None:
+            lease.deletion_requested_at = datetime.now(UTC)
+            artifact = (
+                await session.execute(
+                    select(ExtractionArtifact).where(
+                        ExtractionArtifact.upload_id == lease.id,
+                        ExtractionArtifact.tenant_id == tenant_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            structured_ids, gcs_keys = await _delete_document_cascade(
+                session,
+                lease=lease,
+                artifact=artifact,
+                preserve_upload_row=True,
+            )
+            lease.deletion_cleanup_gcs_keys = sorted(gcs_keys)
+            lease.deletion_cleanup_document_ids = [
+                str(value) for value in structured_ids
+            ]
+            refresh_contract_products = bool(
+                getattr(lease, "deletion_refresh_contract_products", False)
+            )
+        else:
+            gcs_keys = set(lease.deletion_cleanup_gcs_keys or [])
+            gcs_keys.add(lease.gcs_key)
+            gcs_keys.add(f"artifacts/{tenant_id}/{lease.id}/extraction.json")
+            structured_ids = [
+                uuid.UUID(value)
+                for value in (lease.deletion_cleanup_document_ids or [])
+            ]
+            refresh_contract_products = lease.deletion_refresh_contract_products
+
         await session.commit()
     except IntegrityError as exc:
         await session.rollback()
+        original_error = getattr(exc, "orig", None)
+        diagnostic = getattr(original_error, "diag", None)
         logger.error(
             "document_delete_conflict",
             tenant_id=tenant_id,
             upload_id=str(upload_id),
             error_class=type(exc).__name__,
+            constraint_name=(
+                getattr(diagnostic, "constraint_name", None)
+                or getattr(original_error, "constraint_name", None)
+            ),
         )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
