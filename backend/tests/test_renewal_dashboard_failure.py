@@ -33,8 +33,12 @@ async def test_missing_notice_and_commercial_values_are_not_invented(monkeypatch
         notice_period_days=None, auto_renew=True, termination_clause=None,
     )
     vendor = SimpleNamespace(name="Vendor")
-    results = [SimpleNamespace(all=lambda: [(contract, vendor)]),
-               SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))]
+    results = [
+        SimpleNamespace(all=lambda: [(contract, vendor)]),
+        SimpleNamespace(all=lambda: []),
+        SimpleNamespace(all=lambda: []),
+        SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [])),
+    ]
     session = SimpleNamespace(execute=AsyncMock(side_effect=results))
     monkeypatch.setattr(negotiation, "acompute_vendor_utilization", AsyncMock(return_value={
         "utilization_pct": None, "has_telemetry": False, "active_users_30d": 0,

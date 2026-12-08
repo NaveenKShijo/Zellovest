@@ -592,6 +592,55 @@ async def list_upcoming_renewals(
         result = await session.execute(query)
         rows = result.all()
 
+        # Keep renewal spend in sync with Vendor 360, which reports the sum of
+        # recorded invoice totals and card transactions for each vendor.
+        vendor_ids = {contract.vendor_id for contract, _vendor in rows}
+        spend_by_vendor: dict[uuid.UUID, Decimal] = {}
+        vendors_with_spend_records: set[uuid.UUID] = set()
+        if vendor_ids:
+            invoice_spend_rows = await session.execute(
+                select(
+                    Invoice.vendor_id,
+                    func.sum(Invoice.total_amount),
+                    func.count(Invoice.id),
+                )
+                .where(
+                    Invoice.tenant_id == resolved_tenant,
+                    Invoice.vendor_id.in_(vendor_ids),
+                )
+                .group_by(Invoice.vendor_id)
+            )
+            for vendor_id, amount, invoice_count in invoice_spend_rows.all():
+                spend_by_vendor[vendor_id] = Decimal(str(amount or 0))
+                if invoice_count:
+                    vendors_with_spend_records.add(vendor_id)
+
+            transaction_spend_rows = await session.execute(
+                select(
+                    CardTransaction.vendor_id,
+                    func.sum(CardTransaction.amount),
+                    func.count(CardTransaction.id),
+                )
+                .where(
+                    CardTransaction.tenant_id == resolved_tenant,
+                    CardTransaction.vendor_id.in_(vendor_ids),
+                )
+                .group_by(CardTransaction.vendor_id)
+            )
+            for vendor_id, amount, transaction_count in transaction_spend_rows.all():
+                spend_by_vendor[vendor_id] = spend_by_vendor.get(
+                    vendor_id, Decimal("0")
+                ) + Decimal(str(amount or 0))
+                if transaction_count:
+                    vendors_with_spend_records.add(vendor_id)
+
+            logger.info(
+                "renewal_vendor_spend_aggregated",
+                tenant_id=resolved_tenant,
+                vendor_count=len(vendor_ids),
+                vendors_with_spend_records=len(vendors_with_spend_records),
+            )
+
         for row in rows:
             contract: Contract = row[0]
             vendor: Vendor | None = row[1] if len(row) > 1 else None
@@ -613,8 +662,12 @@ async def list_upcoming_renewals(
 
             vendor_name = vendor.name if vendor else "Unknown Vendor"
 
-            # Annual spend is not reliably derivable from versioned prices alone.
-            annual_spend = None
+            # Mirror the invoice and transaction aggregate shown in Vendor 360.
+            annual_spend = (
+                float(spend_by_vendor.get(contract.vendor_id, Decimal("0")))
+                if contract.vendor_id in vendors_with_spend_records
+                else None
+            )
 
             leverage_points = []
             if contract.auto_renew:
