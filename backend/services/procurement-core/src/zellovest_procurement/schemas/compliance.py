@@ -102,10 +102,11 @@ class ReconcileInvoiceResponse(BaseModel):
 
 
 class InvoiceTermMappingItem(BaseModel):
-    """Reviewer-selected contract term for one invoice line."""
+    """Reviewer-selected contract term and optional PO line for one invoice line."""
 
     invoice_line_id: UUID
     contract_term_id: UUID
+    po_line_id: UUID | None = None
 
 
 class InvoiceTermMappingRequest(BaseModel):
@@ -140,6 +141,29 @@ class InvoiceTermCandidate(BaseModel):
     effective_to: str | None = None
 
 
+class InvoicePOLineCandidate(BaseModel):
+    """Purchase-order line offered as a three-way match candidate."""
+
+    id: UUID
+    line_no: int
+    product_code: str | None = None
+    description: str
+    quantity: float
+    unit_price: float
+    total: float
+
+
+class InvoicePOCandidate(BaseModel):
+    """Purchase order and its line items offered for invoice mapping."""
+
+    id: UUID
+    po_number: str
+    contract_id: UUID | None = None
+    currency: str
+    total_amount: float
+    line_items: list[InvoicePOLineCandidate] = Field(default_factory=list)
+
+
 class InvoiceContractCandidate(BaseModel):
     """Contract and effective terms that can govern an invoice."""
 
@@ -156,10 +180,11 @@ class InvoiceTermCandidatesResponse(BaseModel):
     invoice_date: str
     lines: list[dict[str, Any]]
     contracts: list[InvoiceContractCandidate]
-    purchase_orders: list[dict[str, Any]] = Field(default_factory=list)
+    purchase_orders: list[InvoicePOCandidate] = Field(default_factory=list)
     selected_po_id: UUID | None = None
     selected_contract_id: UUID | None = None
     selected_mappings: dict[str, str] = Field(default_factory=dict)
+    selected_po_line_mappings: dict[str, str] = Field(default_factory=dict)
 
 
 class InvoiceTermMappingResponse(BaseModel):

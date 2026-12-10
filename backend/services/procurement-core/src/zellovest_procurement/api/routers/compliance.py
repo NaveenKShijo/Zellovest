@@ -42,7 +42,7 @@ from zellovest_shared.db.models import (
     Vendor as VendorRow,
 )
 from zellovest_shared.logging_conf import get_logger
-from zellovest_shared.pricing import normalize_text, term_effective_on
+from zellovest_shared.pricing import PRICE_TOLERANCE, normalize_text, term_effective_on
 from zellovest_procurement.services.ap_reconciliation import (
     current_audit_recovery,
     is_current_exception,
@@ -54,7 +54,8 @@ router = APIRouter(prefix="/compliance", tags=["compliance"])
 RULE_LABELS: dict[str, str] = {
     "price": "Price Creep",
     "quantity": "Quantity Tier Mismatch",
-    "missing_po": "Missing PO",
+    "missing_po": "PO Control",
+    "po_line": "PO Line Mismatch",
     "discount": "Discount Omission",
     "tax": "Tax Discrepancy",
     "freight": "Freight Surcharge",
@@ -82,6 +83,9 @@ def _rule_explanation(
     billed: float | None,
     expected: float | None,
     variance_amount: float | None,
+    po_number: str | None = None,
+    invoice_line: InvoiceLineRow | None = None,
+    po_line: POLineItemRow | None = None,
 ) -> str:
     """Produce deterministic, rule-specific audit explanations."""
     b_val = billed if billed is not None else 0.0
@@ -89,7 +93,49 @@ def _rule_explanation(
     v_val = variance_amount if variance_amount is not None else (b_val - e_val)
 
     if rule_key == "missing_po":
-        return f"Invoice total of ${b_val:,.2f} billed without an authorized Purchase Order (Enterprise PO threshold: $5,000.00)."
+        if po_number and expected is not None:
+            return (
+                f"Invoice total of ${b_val:,.2f} exceeds purchase order "
+                f"{po_number}'s ${e_val:,.2f} authorized ceiling."
+            )
+        if po_number:
+            return (
+                f"Purchase order {po_number} is linked, but it does not belong "
+                "to the invoice vendor."
+            )
+        return (
+            f"Invoice total of ${b_val:,.2f} billed without an authorized "
+            "Purchase Order (Enterprise PO threshold: $5,000.00)."
+        )
+    if rule_key == "po_line":
+        if invoice_line is None:
+            return f"Invoice line does not match an authorized line on PO {po_number or '—'}."
+        if po_line is None:
+            return (
+                f"Invoice line {invoice_line.line_no} ({invoice_line.description}) "
+                f"has no matching line on purchase order {po_number or '—'}."
+            )
+        issues = []
+        if float(invoice_line.quantity) > float(po_line.quantity) + float(PRICE_TOLERANCE):
+            issues.append(
+                f"quantity {float(invoice_line.quantity):g} exceeds PO quantity "
+                f"{float(po_line.quantity):g}"
+            )
+        if float(invoice_line.unit_price) > float(po_line.unit_price) + float(PRICE_TOLERANCE):
+            issues.append(
+                f"unit price ${float(invoice_line.unit_price):,.2f} exceeds PO price "
+                f"${float(po_line.unit_price):,.2f}"
+            )
+        if float(invoice_line.total) > float(po_line.total) + float(PRICE_TOLERANCE):
+            issues.append(
+                f"line total ${float(invoice_line.total):,.2f} exceeds PO amount "
+                f"${float(po_line.total):,.2f}"
+            )
+        detail = "; ".join(issues) if issues else "the selected PO line needs review"
+        return (
+            f"Invoice line {invoice_line.line_no} does not comply with PO "
+            f"{po_number or '—'} line {po_line.line_no}: {detail}."
+        )
     if rule_key == "freight":
         return f"Freight fee of ${b_val:,.2f} billed on FOB Destination / freight-included contract terms."
     if rule_key == "payment_term":
@@ -150,11 +196,16 @@ async def get_compliance_kpis(
     audited_invoices_count = (await session.scalar(audited_count_stmt)) or 0
 
     # Active discrepancy amount & flagged invoice count
-    current_exception = or_(
-        ExceptionRow.audit_run_id == InvoiceRow.current_reconciliation_run_id,
-        and_(
-            InvoiceRow.current_reconciliation_run_id.is_(None),
-            ExceptionRow.audit_run_id.is_(None),
+    current_exception = and_(
+        InvoiceRow.reconciliation_status.in_(
+            ("completed", "needs_review", "blocked")
+        ),
+        or_(
+            ExceptionRow.audit_run_id == InvoiceRow.current_reconciliation_run_id,
+            and_(
+                InvoiceRow.current_reconciliation_run_id.is_(None),
+                ExceptionRow.audit_run_id.is_(None),
+            ),
         ),
     )
     exc_stats = await session.execute(
@@ -258,6 +309,18 @@ async def list_reconciliation_exceptions(
 ) -> ReconciliationExceptionListResponse:
     """List reconciliation exceptions with filtering and pagination."""
     active_tenant = (user.tenant_id if user else None) or tenant_id or "default-org"
+    current_exception = and_(
+        InvoiceRow.reconciliation_status.in_(
+            ("completed", "needs_review", "blocked")
+        ),
+        or_(
+            ExceptionRow.audit_run_id == InvoiceRow.current_reconciliation_run_id,
+            and_(
+                InvoiceRow.current_reconciliation_run_id.is_(None),
+                ExceptionRow.audit_run_id.is_(None),
+            ),
+        ),
+    )
 
     query = (
         select(
@@ -276,13 +339,7 @@ async def list_reconciliation_exceptions(
         )
         .where(
             ExceptionRow.tenant_id == active_tenant,
-            or_(
-                ExceptionRow.audit_run_id == InvoiceRow.current_reconciliation_run_id,
-                and_(
-                    InvoiceRow.current_reconciliation_run_id.is_(None),
-                    ExceptionRow.audit_run_id.is_(None),
-                ),
-            ),
+            current_exception,
         )
     )
 
@@ -321,6 +378,7 @@ async def list_reconciliation_exceptions(
 
     invoice_line_ids = {exc.invoice_line_id for exc, *_ in rows if exc.invoice_line_id}
     contract_term_ids = {exc.contract_term_id for exc, *_ in rows if exc.contract_term_id}
+    po_line_ids = {exc.po_line_id for exc, *_ in rows if exc.po_line_id}
     invoice_lines_by_id: dict[UUID, InvoiceLineRow] = {}
     if invoice_line_ids:
         invoice_lines_by_id = {
@@ -347,6 +405,19 @@ async def list_reconciliation_exceptions(
                 )
             ).all()
         }
+    po_lines_by_id: dict[UUID, POLineItemRow] = {}
+    if po_line_ids:
+        po_lines_by_id = {
+            po_line.id: po_line
+            for po_line in (
+                await session.scalars(
+                    select(POLineItemRow).where(
+                        POLineItemRow.tenant_id == active_tenant,
+                        POLineItemRow.id.in_(po_line_ids),
+                    )
+                )
+            ).all()
+        }
 
     items: list[ReconciliationExceptionItem] = []
     for exc, inv, vendor, contract, po in rows:
@@ -357,6 +428,7 @@ async def list_reconciliation_exceptions(
         line_items_comparison: list[LineItemComparisonItem] = []
         inv_line = invoice_lines_by_id.get(exc.invoice_line_id)
         contract_term = contract_terms_by_id.get(exc.contract_term_id)
+        po_line = po_lines_by_id.get(exc.po_line_id)
 
         reason = _rule_explanation(
             rule_key=rule_key,
@@ -364,6 +436,9 @@ async def list_reconciliation_exceptions(
             billed=exc.billed_value,
             expected=exc.expected_value,
             variance_amount=exc.variance_amount,
+            po_number=po.po_number if po else None,
+            invoice_line=inv_line,
+            po_line=po_line,
         )
 
         if inv_line:
@@ -371,7 +446,7 @@ async def list_reconciliation_exceptions(
             if rule_key in {"quantity", "payment_term"}:
                 contracted_price = float(exc.expected_value or 0.0)
                 billed_price = float(exc.billed_value or 0.0)
-            elif rule_key in {"line_amount", "tax", "freight"}:
+            elif rule_key in {"line_amount", "tax", "freight", "po_line"}:
                 contracted_price = float(exc.expected_value or 0.0)
                 billed_price = float(exc.billed_value or 0.0)
             elif rule_key == "date":
@@ -391,8 +466,12 @@ async def list_reconciliation_exceptions(
             unit_variance = (
                 0.0 if rule_key == "date" else round(billed_price - contracted_price, 2)
             )
+            if rule_key == "po_line" and exc.variance_amount is not None:
+                unit_variance = float(exc.variance_amount)
             extended_var = (
-                float(exc.measurement_variance)
+                float(exc.variance_amount)
+                if rule_key == "po_line" and exc.variance_amount is not None
+                else float(exc.measurement_variance)
                 if exc.measurement_variance is not None
                 else float(exc.variance_amount)
                 if exc.variance_amount is not None
@@ -403,13 +482,27 @@ async def list_reconciliation_exceptions(
                 LineItemComparisonItem(
                     id=str(inv_line.id),
                     line_number=inv_line.line_no,
-                    product_code=inv_line.product_code or (contract_term.product_code if contract_term else None),
-                    description=inv_line.description or (contract_term.description if contract_term else "Line item discrepancy"),
+                    product_code=(
+                        inv_line.product_code
+                        or (contract_term.product_code if contract_term else None)
+                        or (po_line.product_code if po_line else None)
+                    ),
+                    description=(
+                        inv_line.description
+                        or (contract_term.description if contract_term else None)
+                        or (po_line.description if po_line else "Line item discrepancy")
+                    ),
                     billed_unit_price=billed_price,
                     contracted_unit_price=contracted_price,
                     billed_quantity=float(inv_line.quantity),
                     tier_min_quantity=float(contract_term.qty_min) if (contract_term and contract_term.qty_min) else None,
-                    tier_max_quantity=float(contract_term.qty_max) if (contract_term and contract_term.qty_max) else None,
+                    tier_max_quantity=(
+                        float(po_line.quantity)
+                        if rule_key == "po_line" and po_line is not None
+                        else float(contract_term.qty_max)
+                        if contract_term and contract_term.qty_max
+                        else None
+                    ),
                     variance_amount=unit_variance,
                     extended_variance_amount=extended_var,
                     measurement_variance=(
@@ -644,17 +737,6 @@ async def get_invoice_term_candidates(
         ContractRow.vendor_id == invoice.vendor_id,
     )
     invoice_metadata = dict(invoice.extra or {})
-    if invoice.contract_id is not None and invoice_metadata.get("contract_link_source") != "audit_inferred":
-        contract_query = contract_query.where(ContractRow.id == invoice.contract_id)
-    elif invoice.po_id is not None:
-        po = await session.scalar(
-            select(PurchaseOrderRow).where(
-                PurchaseOrderRow.id == invoice.po_id,
-                PurchaseOrderRow.tenant_id == active_tenant,
-            )
-        )
-        if po is not None and po.contract_id is not None:
-            contract_query = contract_query.where(ContractRow.id == po.contract_id)
     contracts = (await session.scalars(contract_query.order_by(ContractRow.contract_number))).all()
     terms_by_contract: dict[UUID, list[ContractTermRow]] = {}
     if contracts:
@@ -719,17 +801,66 @@ async def get_invoice_term_candidates(
             ).order_by(PurchaseOrderRow.po_number)
         )
     ).all()
+    po_lines_by_id: dict[UUID, list[POLineItemRow]] = {
+        purchase_order.id: [] for purchase_order in purchase_orders
+    }
+    if po_lines_by_id:
+        po_line_rows = (
+            await session.scalars(
+                select(POLineItemRow)
+                .where(
+                    POLineItemRow.tenant_id == active_tenant,
+                    POLineItemRow.po_id.in_(list(po_lines_by_id)),
+                )
+                .order_by(POLineItemRow.po_id, POLineItemRow.line_no)
+            )
+        ).all()
+        for po_line in po_line_rows:
+            po_lines_by_id[po_line.po_id].append(po_line)
+    stored_po_line_mappings = invoice_metadata.get("purchase_order_line_mappings") or {}
+    current_po_line_ids = {
+        str(po_line.id) for po_line in po_lines_by_id.get(invoice.po_id, [])
+    }
+    po_line_mappings = (
+        {
+            str(invoice_line_id): str(po_line_id)
+            for invoice_line_id, po_line_id in stored_po_line_mappings.items()
+            if str(po_line_id) in current_po_line_ids
+        }
+        if isinstance(stored_po_line_mappings, dict)
+        else {}
+    )
     return InvoiceTermCandidatesResponse(
         invoice_id=invoice.id,
         invoice_date=invoice_date.isoformat(),
         purchase_orders=[
-            {"id": str(po.id), "po_number": po.po_number, "currency": po.currency,
-             "total_amount": float(po.total_amount)}
+            {
+                "id": po.id,
+                "po_number": po.po_number,
+                "contract_id": po.contract_id,
+                "currency": po.currency,
+                "total_amount": float(po.total_amount),
+                "line_items": [
+                    {
+                        "id": line.id,
+                        "line_no": line.line_no,
+                        "product_code": line.product_code,
+                        "description": line.description,
+                        "quantity": float(line.quantity),
+                        "unit_price": float(line.unit_price),
+                        "total": float(line.total),
+                    }
+                    for line in po_lines_by_id[po.id]
+                ],
+            }
             for po in purchase_orders
         ],
         selected_po_id=invoice.po_id,
         selected_contract_id=invoice.contract_id,
         selected_mappings=invoice_metadata.get("commercial_term_mappings") or {},
+        selected_po_line_mappings=(
+            po_line_mappings if isinstance(po_line_mappings, dict) else {}
+        ),
         lines=[
             {
                 "invoice_line_id": line.id,
@@ -778,16 +909,8 @@ async def map_invoice_terms(
             detail="Selected agreement does not belong to this invoice vendor.",
         )
     metadata = dict(invoice.extra or {})
-    if (
-        invoice.contract_id is not None
-        and invoice.contract_id != contract.id
-        and metadata.get("contract_link_source") != "audit_inferred"
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="The invoice already has a verified agreement link; update that link before mapping terms.",
-        )
-    chosen_po_id = body.po_id or invoice.po_id
+    po_selection_provided = "po_id" in body.model_fields_set
+    chosen_po_id = body.po_id if po_selection_provided else invoice.po_id
     if chosen_po_id is not None:
         po = await session.scalar(
             select(PurchaseOrderRow).where(
@@ -805,6 +928,35 @@ async def map_invoice_terms(
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="The selected agreement differs from the agreement linked to the purchase order.",
+            )
+
+    po_line_mapping_provided = any(
+        "po_line_id" in mapping.model_fields_set for mapping in body.line_mappings
+    )
+    selected_po_line_ids = list({
+        mapping.po_line_id
+        for mapping in body.line_mappings
+        if mapping.po_line_id is not None
+    })
+    if selected_po_line_ids and chosen_po_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Select a purchase order before mapping its line items.",
+        )
+    if selected_po_line_ids:
+        selected_po_lines = (
+            await session.scalars(
+                select(POLineItemRow).where(
+                    POLineItemRow.tenant_id == active_tenant,
+                    POLineItemRow.po_id == chosen_po_id,
+                    POLineItemRow.id.in_(selected_po_line_ids),
+                )
+            )
+        ).all()
+        if len(selected_po_lines) != len(set(selected_po_line_ids)):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Every selected PO line must belong to the selected purchase order.",
             )
 
     line_ids = [mapping.invoice_line_id for mapping in body.line_mappings]
@@ -850,13 +1002,23 @@ async def map_invoice_terms(
     line_mappings = dict(metadata.get("commercial_term_mappings") or {})
     for mapping in body.line_mappings:
         line_mappings[str(mapping.invoice_line_id)] = str(mapping.contract_term_id)
+    po_line_mappings = {
+        str(mapping.invoice_line_id): str(mapping.po_line_id)
+        for mapping in body.line_mappings
+        if mapping.po_line_id is not None
+    }
     reviewer_id = str(user.id) if user else None
     reviewed_at = datetime.now(UTC)
+    previous_po_id = invoice.po_id
     metadata["commercial_term_mappings"] = line_mappings
-    if body.po_id is not None:
+    if po_selection_provided:
         invoice.po_id = body.po_id
         metadata["po_link_source"] = "reviewer"
         metadata.pop("po_contract_link_source", None)
+    if po_line_mapping_provided or (
+        po_selection_provided and chosen_po_id != previous_po_id
+    ):
+        metadata["purchase_order_line_mappings"] = po_line_mappings
     metadata["contract_link_source"] = "reviewer"
     metadata["commercial_mapping_review"] = {
         "contract_id": str(contract.id),
@@ -866,6 +1028,9 @@ async def map_invoice_terms(
             {
                 "invoice_line_id": str(mapping.invoice_line_id),
                 "contract_term_id": str(mapping.contract_term_id),
+                "po_line_id": (
+                    str(mapping.po_line_id) if mapping.po_line_id is not None else None
+                ),
             }
             for mapping in body.line_mappings
         ],
@@ -939,6 +1104,7 @@ async def map_invoice_terms(
         contract_id=str(contract.id),
         reviewer_id=reviewer_id,
         mapping_count=len(body.line_mappings),
+        po_line_mapping_count=len(po_line_mappings),
         task_id=task_id,
         reconciliation_status=reconciliation_status,
     )

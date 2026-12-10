@@ -656,13 +656,33 @@ export interface InvoiceTermCandidate {
   effective_to: string | null;
 }
 
+export interface InvoicePOLineCandidate {
+  id: string;
+  line_no: number;
+  product_code: string | null;
+  description: string;
+  quantity: number;
+  unit_price: number;
+  total: number;
+}
+
+export interface InvoicePOCandidate {
+  id: string;
+  po_number: string;
+  contract_id: string | null;
+  currency: string;
+  total_amount: number;
+  line_items: InvoicePOLineCandidate[];
+}
+
 export interface InvoiceTermCandidatesResponse {
   invoice_id: string;
   invoice_date: string;
   selected_po_id: string | null;
   selected_contract_id: string | null;
   selected_mappings: Record<string, string>;
-  purchase_orders?: Array<{ id: string; po_number: string; currency: string; total_amount: number }>;
+  selected_po_line_mappings: Record<string, string>;
+  purchase_orders?: InvoicePOCandidate[];
   lines: Array<{
     invoice_line_id: string;
     line_no: number;
@@ -682,10 +702,11 @@ export interface InvoiceTermCandidatesResponse {
 
 export interface InvoiceTermMappingRequest {
   contract_id: string;
-  po_id?: string;
+  po_id?: string | null;
   line_mappings: Array<{
     invoice_line_id: string;
     contract_term_id: string;
+    po_line_id: string | null;
   }>;
 }
 

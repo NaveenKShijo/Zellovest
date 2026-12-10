@@ -22,6 +22,7 @@ from zellovest_shared.db.models import (
     ExtractionArtifact,
     Invoice as InvoiceRow,
     InvoiceLineItem as InvoiceLineRow,
+    POLineItem as POLineRow,
     PurchaseOrder as PurchaseOrderRow,
     ReconciliationAuditRun,
     ReconciliationException,
@@ -48,10 +49,11 @@ from zellovest_shared.pricing import (
 from zellovest_workers.celery_app import QUEUE_ANALYTICS, celery_app
 
 logger = get_logger(__name__)
-_RULE_VERSION = "ap-reconcile-v3"
+_RULE_VERSION = "ap-reconcile-v4"
 _RULES = (
     "date",
     "purchase_order",
+    "po_line",
     "freight",
     "quantity",
     "price",
@@ -88,6 +90,27 @@ def _same_product(invoice_line: InvoiceLineRow, term: ContractTermRow) -> bool:
     return bool(_text(invoice_line.description)) and _text(invoice_line.description) == _text(
         term.description
     )
+
+
+def _same_po_product(invoice_line: InvoiceLineRow, po_line: POLineRow) -> bool:
+    """Match an invoice line to a PO line by product code or description."""
+    invoice_code = _text(invoice_line.product_code)
+    po_code = _text(po_line.product_code)
+    if invoice_code and po_code:
+        return invoice_code == po_code
+    return bool(_text(invoice_line.description)) and _text(invoice_line.description) == _text(
+        po_line.description
+    )
+
+
+def _reviewer_selected_po_line(
+    po_lines: list[POLineRow],
+    mapping_id: str | None,
+) -> POLineRow | None:
+    """Resolve a reviewer PO-line mapping only against the selected PO."""
+    return next(
+        (line for line in po_lines if str(line.id) == str(mapping_id)), None
+    ) if mapping_id else None
 
 
 def _reviewer_selected_term(
@@ -147,6 +170,7 @@ def _make_exception(
     measurement_variance: Decimal | None = None,
     variance_unit: str | None = None,
     po_id: UUID | None = None,
+    po_line_id: UUID | None = None,
     severity_override: str | None = None,
 ) -> ReconciliationException:
     """Build an immutable finding, keeping monetary and measured variance apart."""
@@ -169,6 +193,7 @@ def _make_exception(
             float(measurement_variance) if measurement_variance is not None else None
         ),
         variance_unit=variance_unit,
+        po_line_id=po_line_id,
         variance_pct=variance_pct,
         severity=severity,
         status=ExceptionStatus.OPEN,
@@ -351,6 +376,7 @@ def _fingerprint(
     contracts: list[ContractRow],
     joined: list[tuple[ContractTermRow, ContractVersionRow, ContractRow]],
     po: PurchaseOrderRow | None,
+    po_lines: list[POLineRow],
 ) -> str:
     """Hash invoice inputs and only commercial terms that can affect this audit."""
     metadata = dict(invoice.extra or {})
@@ -409,6 +435,7 @@ def _fingerprint(
         "discount_amount": metadata.get("discount_amount"),
         "credit_amount": metadata.get("credit_amount"),
         "term_mappings": metadata.get("commercial_term_mappings"),
+        "po_line_mappings": metadata.get("purchase_order_line_mappings"),
         "lines": [
             {
                 key: _canonical(getattr(line, key))
@@ -481,6 +508,22 @@ def _fingerprint(
             if po is not None
             else None
         ),
+        "po_lines": [
+            {
+                key: _canonical(getattr(po_line, key))
+                for key in (
+                    "id",
+                    "po_id",
+                    "line_no",
+                    "product_code",
+                    "description",
+                    "quantity",
+                    "unit_price",
+                    "total",
+                )
+            }
+            for po_line in po_lines
+        ],
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -535,6 +578,18 @@ def _run_reconciliation(tenant_id: str, invoice_id: str, *, force: bool) -> dict
             if invoice.po_id
             else None
         )
+        po_lines = (
+            session.execute(
+                select(POLineRow)
+                .where(
+                    POLineRow.tenant_id == tenant_id,
+                    POLineRow.po_id == po.id,
+                )
+                .order_by(POLineRow.line_no)
+            ).scalars().all()
+            if po is not None
+            else []
+        )
         requested_contract_id = invoice.contract_id or (po.contract_id if po else None)
         if invoice.contract_id and po and po.contract_id and invoice.contract_id != po.contract_id:
             requested_contract_id = invoice.contract_id
@@ -569,7 +624,7 @@ def _run_reconciliation(tenant_id: str, invoice_id: str, *, force: bool) -> dict
                 ).all()
             )
 
-        fingerprint = _fingerprint(invoice, lines, contracts, joined, po)
+        fingerprint = _fingerprint(invoice, lines, contracts, joined, po, po_lines)
         latest_run = session.execute(
             select(ReconciliationAuditRun)
             .where(
@@ -731,7 +786,17 @@ def _run_reconciliation(tenant_id: str, invoice_id: str, *, force: bool) -> dict
             review_reason = "No commercial contract terms are available for this vendor and invoice date."
 
         if state == "blocked":
-            for rule in ("date", "purchase_order", "freight", "quantity", "price", "discount", "tax", "payment_term"):
+            for rule in (
+                "date",
+                "purchase_order",
+                "po_line",
+                "freight",
+                "quantity",
+                "price",
+                "discount",
+                "tax",
+                "payment_term",
+            ):
                 _set_rule(rule_results, rule, "requires_review", review_reason)
             return _finalize_run(
                 session,
@@ -764,6 +829,17 @@ def _run_reconciliation(tenant_id: str, invoice_id: str, *, force: bool) -> dict
                 )
             )
             _set_rule(rule_results, "purchase_order", "failed", "Purchase order belongs to a different vendor.")
+        elif po is not None and po.currency.upper() != invoice.currency.upper():
+            review_reason = review_reason or (
+                f"Invoice currency {invoice.currency} differs from purchase order "
+                f"currency {po.currency}; PO amount checks need review."
+            )
+            _set_rule(
+                rule_results,
+                "purchase_order",
+                "requires_review",
+                "Invoice and purchase order currencies differ.",
+            )
         elif po is not None and _decimal(invoice.total_amount) > _decimal(po.total_amount) + PRICE_TOLERANCE:
             anchor = next((row for row in joined if row[2].id == (invoice.contract_id or po.contract_id)), joined[0])
             overage = _decimal(invoice.total_amount) - _decimal(po.total_amount)
@@ -805,6 +881,8 @@ def _run_reconciliation(tenant_id: str, invoice_id: str, *, force: bool) -> dict
 
         mappings = metadata.get("commercial_term_mappings")
         mappings = mappings if isinstance(mappings, dict) else {}
+        po_line_mappings = metadata.get("purchase_order_line_mappings")
+        po_line_mappings = po_line_mappings if isinstance(po_line_mappings, dict) else {}
         active_rows = [
             (term, version, contract)
             for term, version, contract in joined
@@ -840,6 +918,149 @@ def _run_reconciliation(tenant_id: str, invoice_id: str, *, force: bool) -> dict
 
         for line in lines:
             quantity = _decimal(line.quantity)
+            if po is None:
+                _set_rule(rule_results, "po_line", "not_applicable")
+            elif po.vendor_id != invoice.vendor_id:
+                _set_rule(
+                    rule_results,
+                    "po_line",
+                    "requires_review",
+                    "PO line matching is unavailable because the selected PO vendor differs from the invoice vendor.",
+                )
+            elif po.currency.upper() != invoice.currency.upper():
+                _set_rule(
+                    rule_results,
+                    "po_line",
+                    "requires_review",
+                    "PO line amounts cannot be compared across different currencies.",
+                )
+            elif not po_lines:
+                review_reason = review_reason or (
+                    f"Purchase order {po.po_number} has no extracted line items; "
+                    "confirm its product schedule before completing the three-way match."
+                )
+                _set_rule(
+                    rule_results,
+                    "po_line",
+                    "requires_review",
+                    "The selected purchase order has no line items.",
+                )
+            else:
+                po_mapping_id = po_line_mappings.get(str(line.id))
+                selected_po_line = _reviewer_selected_po_line(po_lines, po_mapping_id)
+                if po_mapping_id and selected_po_line is None:
+                    review_reason = review_reason or (
+                        f"The selected PO line for invoice line {line.line_no} is no longer "
+                        "on the selected purchase order; map it again."
+                    )
+                    _set_rule(
+                        rule_results,
+                        "po_line",
+                        "requires_review",
+                        f"The PO line mapping for invoice line {line.line_no} is stale.",
+                    )
+                else:
+                    matching_po_lines = [
+                        po_line for po_line in po_lines if _same_po_product(line, po_line)
+                    ]
+                    if selected_po_line is None and len(matching_po_lines) == 1:
+                        selected_po_line = matching_po_lines[0]
+                    elif selected_po_line is None and len(matching_po_lines) > 1:
+                        review_reason = review_reason or (
+                            f"Invoice line {line.line_no} matches multiple PO lines; "
+                            "select the authorized line."
+                        )
+                        _set_rule(
+                            rule_results,
+                            "po_line",
+                            "requires_review",
+                            f"Invoice line {line.line_no} matches multiple PO lines.",
+                        )
+                    elif selected_po_line is None:
+                        exceptions.append(
+                            _make_exception(
+                                invoice=invoice,
+                                invoice_line=line,
+                                contract=None,
+                                version=None,
+                                term=None,
+                                rule=ExceptionRule.PO_LINE,
+                                expected=None,
+                                billed=_decimal(line.unit_price),
+                                # An unmatched line is a control finding. Its full
+                                # billed amount is not itself a proven overcharge.
+                                variance_amount=None,
+                                variance_pct=None,
+                                po_id=po.id,
+                                severity_override="high",
+                            )
+                        )
+                        _set_rule(
+                            rule_results,
+                            "po_line",
+                            "failed",
+                            f"Invoice line {line.line_no} has no matching line on PO {po.po_number}.",
+                        )
+                    else:
+                        po_quantity = _decimal(selected_po_line.quantity)
+                        po_unit_price = _decimal(selected_po_line.unit_price)
+                        po_total = _decimal(selected_po_line.total)
+                        quantity_over = quantity > po_quantity + PRICE_TOLERANCE
+                        price_over = _decimal(line.unit_price) > po_unit_price + PRICE_TOLERANCE
+                        total_over = _decimal(line.total) > po_total + PRICE_TOLERANCE
+                        if quantity_over or price_over or total_over:
+                            monetary_variances = [
+                                _decimal(line.total) - po_total if total_over else Decimal("0"),
+                                (_decimal(line.unit_price) - po_unit_price) * quantity
+                                if price_over
+                                else Decimal("0"),
+                            ]
+                            variance_amount = max(monetary_variances)
+                            if total_over and po_total:
+                                variance_pct = float(variance_amount / po_total * 100)
+                            elif price_over and po_unit_price:
+                                variance_pct = float(
+                                    (_decimal(line.unit_price) - po_unit_price)
+                                    / po_unit_price
+                                    * 100
+                                )
+                            elif quantity_over and po_quantity:
+                                variance_pct = float(
+                                    (quantity - po_quantity) / po_quantity * 100
+                                )
+                            else:
+                                variance_pct = 100.0
+                            exceptions.append(
+                                _make_exception(
+                                    invoice=invoice,
+                                    invoice_line=line,
+                                    contract=None,
+                                    version=None,
+                                    term=None,
+                                    rule=ExceptionRule.PO_LINE,
+                                    expected=po_unit_price,
+                                    billed=_decimal(line.unit_price),
+                                    variance_amount=(
+                                        variance_amount if variance_amount > 0 else None
+                                    ),
+                                    variance_pct=variance_pct,
+                                    measurement_variance=(quantity - po_quantity)
+                                    if quantity_over
+                                    else None,
+                                    variance_unit="units" if quantity_over else None,
+                                    po_id=po.id,
+                                    po_line_id=selected_po_line.id,
+                                )
+                            )
+                            _set_rule(
+                                rule_results,
+                                "po_line",
+                                "failed",
+                                f"Invoice line {line.line_no} exceeds PO line {selected_po_line.line_no} quantity, price, or amount limits.",
+                            )
+                        else:
+                            _set_rule(rule_results, "po_line", "passed")
+
             product_rows = [row for row in joined if _same_product(line, row[0])]
             effective_rows = [row for row in active_rows if _same_product(line, row[0])]
             mapping_id = mappings.get(str(line.id)) or mappings.get(str(line.line_no))
@@ -1206,7 +1427,7 @@ def _record_failed_run(tenant_id: str, invoice_id: str, error_class: str) -> Non
                     InvoiceLineRow.tenant_id == tenant_id,
                 )
             ).scalars().all()
-            fingerprint = _fingerprint(invoice, lines, [], [], None)
+            fingerprint = _fingerprint(invoice, lines, [], [], None, [])
             run = ReconciliationAuditRun(
                 tenant_id=tenant_id,
                 invoice_id=invoice.id,
@@ -1263,7 +1484,10 @@ def reconcile_vendor(tenant_id: str, vendor_id: str) -> dict[str, Any]:
                 InvoiceRow.tenant_id == tenant_id,
                 InvoiceRow.vendor_id == UUID(vendor_id),
             )
-            .values(reconciliation_status="pending")
+            .values(
+                reconciliation_status="pending",
+                current_reconciliation_run_id=None,
+            )
             .execution_options(synchronize_session=False)
         )
         invoice_ids = session.execute(

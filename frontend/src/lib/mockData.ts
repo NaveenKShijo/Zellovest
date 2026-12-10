@@ -146,7 +146,7 @@ export const MOCK_RECONCILIATION_ITEMS: ReconciliationItem[] = [
     currency: 'USD',
     discrepancyAmount: 92000,
     primaryRule: 'missing_po',
-    ruleLabel: 'Missing PO',
+    ruleLabel: 'PO Control',
     severity: 'high',
     status: 'open',
     contractId: 'cnt-snow-2024',

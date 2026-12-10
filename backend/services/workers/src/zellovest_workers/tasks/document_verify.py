@@ -860,6 +860,17 @@ def _link_invoice_to_purchase_order(
     if not normalized_number:
         return False
     metadata = dict(invoice.extra or {})
+    if metadata.get("po_link_source") == "reviewer":
+        metadata["po_number"] = po_number
+        invoice.extra = metadata
+        logger.info(
+            "invoice_po_link_reviewer_override_preserved",
+            tenant_id=invoice.tenant_id,
+            invoice_id=str(invoice.id),
+            po_id=str(invoice.po_id) if invoice.po_id else None,
+            po_number=po_number,
+        )
+        return invoice.po_id is not None
     previous_number = str(metadata.get("po_number") or "").strip()
     previously_auto_linked = metadata.get("po_link_source") == "invoice_po_number"
     if (
@@ -959,6 +970,8 @@ def _link_invoices_to_purchase_order(
     linked_count = 0
     for invoice in invoices:
         metadata = dict(invoice.extra or {})
+        if metadata.get("po_link_source") == "reviewer":
+            continue
         po_number = str(metadata.get("po_number") or "").strip()
         normalized_number = normalize_purchase_order_number(po_number)
         matches = orders_by_reference.get(normalized_number, [])

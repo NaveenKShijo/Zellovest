@@ -204,7 +204,8 @@ function toRequest(form: InvoiceForm): InvoiceReviewCommitRequest {
     };
 }
 
-function CommercialTermMappingPanel({
+/** Lets reviewers remap invoice lines and immediately rerun AP reconciliation. */
+export function CommercialTermMappingPanel({
     invoiceId,
     onMapped,
 }: {
@@ -217,6 +218,7 @@ function CommercialTermMappingPanel({
     const [contractId, setContractId] = useState('');
     const [poId, setPoId] = useState('');
     const [termSelections, setTermSelections] = useState<Record<string, string>>({});
+    const [poLineSelections, setPoLineSelections] = useState<Record<string, string>>({});
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<string | null>(null);
@@ -230,6 +232,7 @@ function CommercialTermMappingPanel({
                 setContractId(data.selected_contract_id ?? data.contracts[0]?.contract_id ?? '');
                 setPoId(data.selected_po_id ?? '');
                 setTermSelections(data.selected_mappings ?? {});
+                setPoLineSelections(data.selected_po_line_mappings ?? {});
             })
             .catch((caught) => {
                 if (active) setError(caught instanceof Error ? caught.message : 'Unable to load contract terms.');
@@ -245,6 +248,7 @@ function CommercialTermMappingPanel({
     const selectedContract = candidateData?.contracts.find((contract) => contract.contract_id === contractId);
     const purchaseOrders = candidateData?.purchase_orders;
     const supportsPurchaseOrders = Array.isArray(purchaseOrders);
+    const selectedPurchaseOrder = purchaseOrders?.find((po) => po.id === poId);
     const allLinesMapped = Boolean(
         candidateData?.lines.length && candidateData.lines.every((line) => termSelections[line.invoice_line_id])
     );
@@ -256,10 +260,11 @@ function CommercialTermMappingPanel({
         try {
             const result = await api.compliance.mapTerms(invoiceId, {
                 contract_id: selectedContract.contract_id,
-                ...(poId ? { po_id: poId } : {}),
+                po_id: poId || null,
                 line_mappings: candidateData.lines.map((line) => ({
                     invoice_line_id: line.invoice_line_id,
                     contract_term_id: termSelections[line.invoice_line_id],
+                    po_line_id: poLineSelections[line.invoice_line_id] || null,
                 })),
             });
             const auditStatus = result.reconciliation_status.replace(/_/g, ' ');
@@ -279,9 +284,9 @@ function CommercialTermMappingPanel({
 
     return (
         <div style={{ marginTop: '12px', padding: '12px', border: '1px solid var(--color-warning-border)', borderRadius: 'var(--radius-md)', background: '#FFFFFF' }}>
-            <h3 style={{ margin: '0 0 5px', color: 'var(--text-primary)', fontSize: '13px' }}>Map invoice lines to contract terms</h3>
+            <h3 style={{ margin: '0 0 5px', color: 'var(--text-primary)', fontSize: '13px' }}>Map invoice items to contract and PO lines</h3>
             <p style={{ margin: '0 0 10px', color: 'var(--text-secondary)', fontSize: '12px', lineHeight: 1.45 }}>
-                Choose the agreement and the effective pricing term for each line. The audit will rerun with these selections recorded.
+                Choose the agreement term and matching purchase order line for each invoice item. Saving reruns AP reconciliation immediately.
             </p>
             {loading ? (
                 <p style={{ margin: 0, color: 'var(--text-muted)', fontSize: '12px' }}>Loading effective agreements…</p>
@@ -312,7 +317,20 @@ function CommercialTermMappingPanel({
                     {supportsPurchaseOrders && purchaseOrders.length > 0 && (
                         <label style={{ display: 'flex', flexDirection: 'column', gap: '5px', color: 'var(--text-secondary)', fontSize: '12px', fontWeight: 600 }}>
                             Purchase order
-                            <select value={poId} onChange={(event) => setPoId(event.target.value)} style={inputStyle}>
+                            <select
+                                value={poId}
+                                onChange={(event) => {
+                                    const nextPoId = event.target.value;
+                                    setPoId(nextPoId);
+                                    setPoLineSelections({});
+                                    const linkedContractId = purchaseOrders.find((po) => po.id === nextPoId)?.contract_id;
+                                    if (linkedContractId && candidateData.contracts.some((contract) => contract.contract_id === linkedContractId)) {
+                                        setContractId(linkedContractId);
+                                        setTermSelections({});
+                                    }
+                                }}
+                                style={inputStyle}
+                            >
                                 <option value="">No purchase order selected</option>
                                 {purchaseOrders.map((po) => (
                                     <option key={po.id} value={po.id}>
@@ -323,24 +341,51 @@ function CommercialTermMappingPanel({
                         </label>
                     )}
                     {candidateData.lines.map((line) => (
-                        <label key={line.invoice_line_id} style={{ display: 'flex', flexDirection: 'column', gap: '5px', color: 'var(--text-secondary)', fontSize: '12px', fontWeight: 600 }}>
-                            Line {line.line_no}: {line.description}
-                            <select
-                                value={termSelections[line.invoice_line_id] ?? ''}
-                                onChange={(event) => setTermSelections((current) => ({ ...current, [line.invoice_line_id]: event.target.value }))}
-                                style={inputStyle}
-                            >
-                                <option value="">Select an effective term</option>
-                                {(selectedContract?.terms ?? []).map((term) => (
-                                    <option key={term.term_id} value={term.term_id}>
-                                        {term.description || term.product_code || `Term ${term.line_no}`} · {term.currency} {term.unit_price.toFixed(2)}
-                                        {term.discount_pct ? ` · ${term.discount_pct}% discount` : ''}
-                                        {term.qty_min != null || term.qty_max != null ? ` · ${term.qty_min ?? '−'} to ${term.qty_max ?? '∞'} units` : ''}
-                                    </option>
-                                ))}
-                            </select>
-                        </label>
+                        <div key={line.invoice_line_id} style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)' }}>
+                            <strong style={{ color: 'var(--text-primary)', fontSize: '12px' }}>
+                                Invoice line {line.line_no}: {line.description}
+                            </strong>
+                            <label style={{ display: 'flex', flexDirection: 'column', gap: '5px', color: 'var(--text-secondary)', fontSize: '12px', fontWeight: 600 }}>
+                                Contract term
+                                <select
+                                    value={termSelections[line.invoice_line_id] ?? ''}
+                                    onChange={(event) => setTermSelections((current) => ({ ...current, [line.invoice_line_id]: event.target.value }))}
+                                    style={inputStyle}
+                                >
+                                    <option value="">Select an effective term</option>
+                                    {(selectedContract?.terms ?? []).map((term) => (
+                                        <option key={term.term_id} value={term.term_id}>
+                                            {term.description || term.product_code || `Term ${term.line_no}`} · {term.currency} {term.unit_price.toFixed(2)}
+                                            {term.discount_pct ? ` · ${term.discount_pct}% discount` : ''}
+                                            {term.qty_min != null || term.qty_max != null ? ` · ${term.qty_min ?? '−'} to ${term.qty_max ?? '∞'} units` : ''}
+                                        </option>
+                                    ))}
+                                </select>
+                            </label>
+                            {selectedPurchaseOrder && selectedPurchaseOrder.line_items.length > 0 && (
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: '5px', color: 'var(--text-secondary)', fontSize: '12px', fontWeight: 600 }}>
+                                    Purchase order line
+                                    <select
+                                        value={poLineSelections[line.invoice_line_id] ?? ''}
+                                        onChange={(event) => setPoLineSelections((current) => ({ ...current, [line.invoice_line_id]: event.target.value }))}
+                                        style={inputStyle}
+                                    >
+                                        <option value="">Auto match by product or description</option>
+                                        {selectedPurchaseOrder.line_items.map((poLine) => (
+                                            <option key={poLine.id} value={poLine.id}>
+                                                Line {poLine.line_no}: {poLine.description} · {poLine.quantity} × {selectedPurchaseOrder.currency} {poLine.unit_price.toFixed(2)}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </label>
+                            )}
+                        </div>
                     ))}
+                    {selectedPurchaseOrder && selectedPurchaseOrder.line_items.length === 0 && (
+                        <p role="alert" style={{ margin: 0, color: 'var(--color-warning)', fontSize: '12px' }}>
+                            No PO line items were extracted from {selectedPurchaseOrder.po_number}. The audit will need the PO lines verified before the three-way match can complete.
+                        </p>
+                    )}
                     {error && <p role="alert" style={{ margin: 0, color: 'var(--color-danger)', fontSize: '12px' }}>{error}</p>}
                     <button
                         type="button"
@@ -377,12 +422,17 @@ export function InvoiceReviewPanel({
 }) {
     const api = useApi();
     const review = document.review;
+    const structuredInvoiceId = document.structured_data?.invoice_id;
+    const invoiceId = review?.invoice_id ?? (
+        typeof structuredInvoiceId === 'string' ? structuredInvoiceId : undefined
+    );
     const [form, setForm] = useState<InvoiceForm>(() => initializeForm(document));
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [drawerDismissed, setDrawerDismissed] = useState(false);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [committed, setCommitted] = useState(review?.status === 'committed');
+    const [mappingOpen, setMappingOpen] = useState(Boolean(review?.commercial_match_required));
     // The explorer's "Review exception" link lands on ``#review``: open the
     // correction drawer immediately instead of making the reviewer hunt for it.
     const reviewHashRequested = useReviewHashRequest();
@@ -426,10 +476,65 @@ export function InvoiceReviewPanel({
                             <p role="alert" style={{ margin: '10px 0 0', padding: '10px 12px', borderRadius: 'var(--radius-md)', background: 'var(--color-warning-subtle)', color: 'var(--color-warning)', fontSize: '12px', lineHeight: 1.5 }}>
                                 Contract matching needs review: {review.reason || 'No unique effective contract term matched this invoice.'}
                             </p>
-                            {review.invoice_id && (
-                                <CommercialTermMappingPanel invoiceId={review.invoice_id} onMapped={onCommitted} />
+                        </>
+                    )}
+                    {invoiceId && (
+                        <>
+                            {!review?.commercial_match_required && (
+                                <button
+                                    type="button"
+                                    onClick={() => setMappingOpen((open) => !open)}
+                                    style={{ marginTop: '10px', padding: '7px 10px', border: '1px solid var(--border-strong)', borderRadius: 'var(--radius-sm)', background: '#FFFFFF', color: 'var(--color-brand)', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}
+                                >
+                                    {mappingOpen ? 'Close item mappings' : 'Edit contract and PO item mappings'}
+                                </button>
+                            )}
+                            {(mappingOpen || review?.commercial_match_required) && (
+                                <CommercialTermMappingPanel
+                                    invoiceId={invoiceId}
+                                    onMapped={() => {
+                                        setMappingOpen(false);
+                                        onCommitted();
+                                    }}
+                                />
                             )}
                         </>
+                    )}
+                </div>
+            </section>
+        );
+    }
+
+    if (document.status === 'extracted' && invoiceId) {
+        return (
+            <section aria-label="Invoice commercial mappings" style={panelStyle}>
+                <div style={{ padding: '16px 20px' }}>
+                    <h2 style={{ margin: '0 0 6px', color: 'var(--text-primary)', fontSize: '15px' }}>
+                        Invoice commercial mappings
+                    </h2>
+                    <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '13px' }}>
+                        Review or change the contract term and purchase order line assigned to each invoice item. Saving reruns AP reconciliation.
+                    </p>
+                    {review?.commercial_match_required && (
+                        <p role="alert" style={{ margin: '10px 0 0', padding: '10px 12px', borderRadius: 'var(--radius-md)', background: 'var(--color-warning-subtle)', color: 'var(--color-warning)', fontSize: '12px', lineHeight: 1.5 }}>
+                            Commercial matching needs review: {review.reason || 'Choose the applicable contract and PO lines.'}
+                        </p>
+                    )}
+                    <button
+                        type="button"
+                        onClick={() => setMappingOpen((open) => !open)}
+                        style={{ marginTop: '10px', padding: '7px 10px', border: '1px solid var(--border-strong)', borderRadius: 'var(--radius-sm)', background: '#FFFFFF', color: 'var(--color-brand)', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}
+                    >
+                        {mappingOpen ? 'Close item mappings' : 'Edit contract and PO item mappings'}
+                    </button>
+                    {mappingOpen && (
+                        <CommercialTermMappingPanel
+                            invoiceId={invoiceId}
+                            onMapped={() => {
+                                setMappingOpen(false);
+                                onCommitted();
+                            }}
+                        />
                     )}
                 </div>
             </section>
@@ -441,6 +546,40 @@ export function InvoiceReviewPanel({
         (review?.status == null && document.status === 'review_needed' && document.has_artifact);
 
     if (!reviewIsOpen) {
+        if (
+            document.status !== 'review_needed' &&
+            invoiceId &&
+            document.structured_data
+        ) {
+            return (
+                <section aria-label="Invoice commercial mappings" style={panelStyle}>
+                    <div style={{ padding: '16px 20px' }}>
+                        <h2 style={{ margin: '0 0 6px', color: 'var(--text-primary)', fontSize: '15px' }}>
+                            Invoice item mappings
+                        </h2>
+                        <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '13px', lineHeight: 1.5 }}>
+                            Update the agreement terms and purchase order lines used by AP reconciliation.
+                        </p>
+                        <button
+                            type="button"
+                            onClick={() => setMappingOpen((open) => !open)}
+                            style={{ marginTop: '10px', padding: '7px 10px', border: '1px solid var(--border-strong)', borderRadius: 'var(--radius-sm)', background: '#FFFFFF', color: 'var(--color-brand)', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}
+                        >
+                            {mappingOpen ? 'Close item mappings' : 'Edit contract and PO item mappings'}
+                        </button>
+                        {mappingOpen && (
+                            <CommercialTermMappingPanel
+                                invoiceId={invoiceId}
+                                onMapped={() => {
+                                    setMappingOpen(false);
+                                    onCommitted();
+                                }}
+                            />
+                        )}
+                    </div>
+                </section>
+            );
+        }
         if (document.status !== 'review_needed') return null;
         return (
             <section id="review" aria-label="Human review needed" style={panelStyle}>

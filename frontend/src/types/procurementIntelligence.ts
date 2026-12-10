@@ -29,6 +29,7 @@ export type ExceptionRuleType =
   | 'freight'
   | 'payment_term'
   | 'missing_po'
+  | 'po_line'
   | 'line_amount'
   | 'subtotal'
   | 'invoice_total';

@@ -27,10 +27,16 @@ const RULE_BADGE_STYLES: Record<
     border: 'var(--color-warning-border)',
   },
   missing_po: {
-    label: 'Missing PO',
+    label: 'PO Control',
     bg: '#FDF2E9',
     color: '#D35400',
     border: '#F5CBA7',
+  },
+  po_line: {
+    label: 'PO Line Mismatch',
+    bg: 'var(--color-warning-subtle)',
+    color: 'var(--color-warning)',
+    border: 'var(--color-warning-border)',
   },
   discount: {
     label: 'Discount Omission',

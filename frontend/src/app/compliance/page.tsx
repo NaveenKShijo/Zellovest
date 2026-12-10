@@ -337,6 +337,10 @@ export default function CompliancePage() {
         onLaunchInvestigation={handleLaunchInvestigation}
         onAcknowledge={handleAcknowledge}
         onResolve={handleResolve}
+        onMapped={() => {
+          setIsModalOpen(false);
+          void fetchData();
+        }}
       />
     </div>
   );

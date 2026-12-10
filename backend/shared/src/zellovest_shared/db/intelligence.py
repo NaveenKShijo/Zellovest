@@ -53,6 +53,7 @@ class ExceptionRule(str, enum.Enum):
     FREIGHT = "freight"
     PAYMENT_TERM = "payment_term"
     MISSING_PO = "missing_po"
+    PO_LINE = "po_line"
     LINE_AMOUNT = "line_amount"
     SUBTOTAL = "subtotal"
     INVOICE_TOTAL = "invoice_total"
@@ -328,6 +329,9 @@ class ReconciliationException(Base):
     )
     po_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("purchase_orders.id"), nullable=True
+    )
+    po_line_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("po_line_items.id"), nullable=True
     )
     rule_type: Mapped[ExceptionRule] = mapped_column(
         Enum(

@@ -1086,7 +1086,7 @@ async def _delete_document_cascade(
     lease: UploadRow,
     artifact: ExtractionArtifact | None,
     preserve_upload_row: bool = False,
-) -> tuple[list[uuid.UUID], set[str]]:
+) -> tuple[list[uuid.UUID], set[str], set[uuid.UUID]]:
     """Remove a document and every ledger record derived from it.
 
     The upload lease is the explorer's document identity, and the structured
@@ -1110,8 +1110,10 @@ async def _delete_document_cascade(
             until remote cleanup and in-flight signed URLs have expired.
 
     Returns:
-        Structured document ids and GCS object keys. When preserving the lease,
-        the helper also records whether contract-product vectors need refresh.
+        Structured document ids, GCS object keys, and vendor ids whose invoices
+        need reconciliation after their purchase order or contract inputs change.
+        When preserving the lease, the helper also records whether
+        contract-product vectors need refresh.
     """
     tenant_id = lease.tenant_id
     gcs_keys = {lease.gcs_key} if lease.gcs_key else set()
@@ -1148,7 +1150,7 @@ async def _delete_document_cascade(
                     UploadRow.id == lease.id,
                 )
             )
-        return structured_ids, gcs_keys
+        return structured_ids, gcs_keys, set()
 
     document_ids = set(structured_ids)
 
@@ -1174,17 +1176,17 @@ async def _delete_document_cascade(
 
     purchase_orders = (
         await session.execute(
-            select(PurchaseOrderRow.id).where(
+            select(PurchaseOrderRow.id, PurchaseOrderRow.vendor_id).where(
                 PurchaseOrderRow.tenant_id == tenant_id,
                 PurchaseOrderRow.source_document_id.in_(document_ids),
             )
         )
-    ).scalars().all()
-    po_ids = set(purchase_orders)
+    ).all()
+    po_ids = {purchase_order.id for purchase_order in purchase_orders}
 
     contracts = (
         await session.execute(
-            select(ContractRow.id, ContractRow.document_id).where(
+            select(ContractRow.id, ContractRow.document_id, ContractRow.vendor_id).where(
                 ContractRow.tenant_id == tenant_id,
                 or_(
                     ContractRow.document_id.in_(document_ids),
@@ -1199,6 +1201,44 @@ async def _delete_document_cascade(
         )
     ).all()
     contract_ids = {contract.id for contract in contracts}
+
+    related_vendor_ids = {purchase_order.vendor_id for purchase_order in purchase_orders}
+    related_vendor_ids.update(contract.vendor_id for contract in contracts)
+    linked_contract_po_ids: set[uuid.UUID] = set()
+    if contract_ids:
+        linked_contract_po_ids = set(
+            (
+                await session.execute(
+                    select(PurchaseOrderRow.id).where(
+                        PurchaseOrderRow.tenant_id == tenant_id,
+                        PurchaseOrderRow.contract_id.in_(contract_ids),
+                    )
+                )
+            ).scalars().all()
+        )
+    affected_po_ids = po_ids | linked_contract_po_ids
+    affected_invoice_clauses = []
+    if affected_po_ids:
+        affected_invoice_clauses.append(InvoiceRow.po_id.in_(affected_po_ids))
+    if contract_ids:
+        affected_invoice_clauses.append(InvoiceRow.contract_id.in_(contract_ids))
+    if related_vendor_ids:
+        affected_invoice_clauses.append(
+            InvoiceRow.vendor_id.in_(related_vendor_ids)
+        )
+    if affected_invoice_clauses:
+        affected_invoice_rows = (
+            await session.execute(
+                select(InvoiceRow.id, InvoiceRow.vendor_id).where(
+                    InvoiceRow.tenant_id == tenant_id,
+                    or_(*affected_invoice_clauses),
+                )
+            )
+        ).all()
+    else:
+        affected_invoice_rows = []
+    affected_invoice_ids = {row.id for row in affected_invoice_rows}
+    affected_vendor_ids = {row.vendor_id for row in affected_invoice_rows}
 
     versions: list[Any] = []  # noqa: ANN401
     if contract_ids:
@@ -1299,8 +1339,6 @@ async def _delete_document_cascade(
         exception_clauses.append(
             ReconciliationException.invoice_line_id.in_(invoice_line_ids)
         )
-    if po_ids:
-        exception_clauses.append(ReconciliationException.po_id.in_(po_ids))
     if contract_ids_to_delete:
         exception_clauses.append(
             ReconciliationException.contract_id.in_(contract_ids_to_delete)
@@ -1317,6 +1355,40 @@ async def _delete_document_cascade(
     # Detach shared ledger records and re-link survivor rows before deleting
     # anything so no foreign key is left pointing at a row being removed.
     if po_ids:
+        # Preserve prior-run findings as history while detaching their optional
+        # PO link; the active audit will be superseded below.
+        po_line_ids_query = select(POLineItemRow.id).where(
+            POLineItemRow.tenant_id == tenant_id,
+            POLineItemRow.po_id.in_(po_ids),
+        )
+        await session.execute(
+            update(ReconciliationException)
+            .where(
+                ReconciliationException.tenant_id == tenant_id,
+                ReconciliationException.po_id.in_(po_ids),
+            )
+            .values(po_id=None, po_line_id=None)
+        )
+        await session.execute(
+            update(ReconciliationException)
+            .where(
+                ReconciliationException.tenant_id == tenant_id,
+                ReconciliationException.po_line_id.in_(po_line_ids_query),
+            )
+            .values(po_line_id=None)
+        )
+        linked_invoices = (
+            await session.scalars(
+                select(InvoiceRow).where(
+                    InvoiceRow.tenant_id == tenant_id,
+                    InvoiceRow.po_id.in_(po_ids),
+                )
+            )
+        ).all()
+        for linked_invoice in linked_invoices:
+            metadata = dict(linked_invoice.extra or {})
+            metadata.pop("purchase_order_line_mappings", None)
+            linked_invoice.extra = metadata
         await session.execute(
             update(InvoiceRow)
             .where(
@@ -1324,6 +1396,28 @@ async def _delete_document_cascade(
                 InvoiceRow.po_id.in_(po_ids),
             )
             .values(po_id=None)
+        )
+    if affected_invoice_ids:
+        # The current result used a PO or contract input that is being removed.
+        # Hide that result immediately and keep the invoice visibly pending
+        # until the post-commit vendor audit writes a replacement run.
+        await session.execute(
+            update(InvoiceRow)
+            .where(
+                InvoiceRow.tenant_id == tenant_id,
+                InvoiceRow.id.in_(affected_invoice_ids),
+            )
+            .values(
+                reconciliation_status="pending",
+                current_reconciliation_run_id=None,
+            )
+        )
+        await session.execute(
+            delete(ReconciliationException).where(
+                ReconciliationException.tenant_id == tenant_id,
+                ReconciliationException.invoice_id.in_(affected_invoice_ids),
+                ReconciliationException.audit_run_id.is_(None),
+            )
         )
     if contract_ids_to_delete:
         await session.execute(
@@ -1553,7 +1647,7 @@ async def _delete_document_cascade(
     )
     if preserve_upload_row:
         lease.deletion_refresh_contract_products = contract_products_changed
-    return structured_ids, gcs_keys
+    return structured_ids, gcs_keys, affected_vendor_ids
 
 
 async def _load_structured_data(
@@ -1606,6 +1700,7 @@ async def _load_structured_data(
             )
         )
         return {
+            "invoice_id": str(invoice.id),
             "invoice_number": invoice.invoice_number,
             "po_number": (invoice.extra or {}).get("po_number"),
             "vendor_name": vendor_name,
@@ -1973,6 +2068,7 @@ async def delete_document(
     tenant_id = lease.tenant_id
     upload_id = lease.id
     user_id = str(getattr(user, "id", ""))
+    affected_reconciliation_vendor_ids: set[uuid.UUID] = set()
     try:
         if getattr(lease, "deletion_requested_at", None) is None:
             lease.deletion_requested_at = datetime.now(UTC)
@@ -1984,7 +2080,11 @@ async def delete_document(
                     )
                 )
             ).scalar_one_or_none()
-            structured_ids, gcs_keys = await _delete_document_cascade(
+            (
+                structured_ids,
+                gcs_keys,
+                affected_reconciliation_vendor_ids,
+            ) = await _delete_document_cascade(
                 session,
                 lease=lease,
                 artifact=artifact,
@@ -2026,6 +2126,34 @@ async def delete_document(
             status_code=status.HTTP_409_CONFLICT,
             detail="The document is still referenced by ledger records and could not be deleted.",
         ) from exc
+
+    for affected_vendor_id in affected_reconciliation_vendor_ids:
+        try:
+            from zellovest_ingestion.services.task_queue import enqueue_task
+
+            task_id = enqueue_task(
+                "zellovest.workers.tasks.ap_audit.reconcile_vendor",
+                {
+                    "tenant_id": tenant_id,
+                    "vendor_id": str(affected_vendor_id),
+                },
+                queue="analytics_tasks",
+            )
+            logger.info(
+                "document_delete_vendor_reconciliation_enqueued",
+                tenant_id=tenant_id,
+                upload_id=str(upload_id),
+                vendor_id=str(affected_vendor_id),
+                task_id=task_id,
+            )
+        except Exception as reconcile_error:
+            logger.warning(
+                "document_delete_vendor_reconciliation_enqueue_failed",
+                tenant_id=tenant_id,
+                upload_id=str(upload_id),
+                vendor_id=str(affected_vendor_id),
+                error_class=type(reconcile_error).__name__,
+            )
 
     _dispatch_document_cleanup(
         tenant_id=tenant_id,

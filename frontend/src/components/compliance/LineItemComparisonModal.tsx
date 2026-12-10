@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { DecisionPacketItem, ReconciliationItem } from '@/types';
 import { useApi } from '@/lib/api';
+import { CommercialTermMappingPanel } from '@/components/documents/InvoiceReviewPanel';
 
 interface LineItemComparisonModalProps {
   item: ReconciliationItem | null;
@@ -12,6 +13,7 @@ interface LineItemComparisonModalProps {
   onLaunchInvestigation: (item: ReconciliationItem) => void;
   onAcknowledge: (itemId: string) => void;
   onResolve?: (itemId: string) => void;
+  onMapped?: () => void;
 }
 
 export function LineItemComparisonModal({
@@ -21,12 +23,14 @@ export function LineItemComparisonModal({
   onLaunchInvestigation,
   onAcknowledge,
   onResolve,
+  onMapped,
 }: LineItemComparisonModalProps) {
   const api = useApi();
   const [packetState, setPacketState] = useState<{
     exceptionId: string;
     packet: DecisionPacketItem | null;
   } | null>(null);
+  const [mappingOpen, setMappingOpen] = useState(false);
 
   useEffect(() => {
     if (!isOpen || !item?.id) return;
@@ -44,6 +48,10 @@ export function LineItemComparisonModal({
       active = false;
     };
   }, [api, isOpen, item?.id]);
+
+  useEffect(() => {
+    setMappingOpen(false);
+  }, [item?.id]);
 
   if (!isOpen || !item) return null;
 
@@ -63,7 +71,8 @@ export function LineItemComparisonModal({
       ? `${item.measurementVariance > 0 ? '+' : ''}${item.measurementVariance} ${item.varianceUnit ?? 'units'}`
       : 'Control finding; no supported cash amount';
   const measurementRule = item.primaryRule === 'quantity' || item.primaryRule === 'payment_term';
-  const controlRule = item.primaryRule === 'date' || item.primaryRule === 'missing_po';
+  const poLineRule = item.primaryRule === 'po_line';
+  const controlRule = ['date', 'missing_po'].includes(item.primaryRule);
   const amountRule = ['line_amount', 'tax', 'freight', 'subtotal', 'invoice_total', 'missing_po'].includes(item.primaryRule);
 
   return (
@@ -313,9 +322,9 @@ export function LineItemComparisonModal({
                     <th style={{ padding: '10px 14px', textAlign: 'left', fontWeight: 600, color: 'var(--text-secondary)' }}>Line #</th>
                     <th style={{ padding: '10px 14px', textAlign: 'left', fontWeight: 600, color: 'var(--text-secondary)' }}>Item & Code</th>
                     <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>{measurementRule ? 'Billed Measurement' : amountRule ? 'Billed Amount' : 'Billed Unit Price'}</th>
-                    <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>{measurementRule ? 'Contracted Measurement' : amountRule ? 'Expected Amount' : 'Contracted Price'}</th>
+                    <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>{measurementRule ? 'Contracted Measurement' : amountRule ? 'Expected Amount' : poLineRule ? 'PO Unit Price' : 'Contracted Price'}</th>
                     <th style={{ padding: '10px 14px', textAlign: 'center', fontWeight: 600, color: 'var(--text-secondary)' }}>Billed Qty</th>
-                    <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>{controlRule ? 'Review' : measurementRule ? 'Variance' : 'Variance ($)'}</th>
+                    <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>{controlRule ? 'Review' : measurementRule || poLineRule ? 'Variance' : 'Variance ($)'}</th>
                     <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)' }}>Variance (%)</th>
                   </tr>
                 </thead>
@@ -323,7 +332,8 @@ export function LineItemComparisonModal({
                   {item.lineItemsComparison.map((li) => {
                     const isMeasurement = li.measurementVariance != null;
                     const measuredVariance = li.measurementVariance ?? 0;
-                    const isVariance = controlRule || (isMeasurement
+                    const reviewOnly = poLineRule && !supportedCashExposure && !isMeasurement;
+                    const isVariance = controlRule || poLineRule || (isMeasurement
                       ? Math.abs(measuredVariance) > 0.001
                       : Math.abs(li.varianceAmount) > 0.01);
                     return (
@@ -358,19 +368,24 @@ export function LineItemComparisonModal({
                           {li.billedQuantity}
                           {li.tierMaxQuantity && (
                             <div style={{ fontSize: '10.5px', color: 'var(--text-muted)' }}>
-                              Tier: {li.tierMinQuantity ?? 0}-{li.tierMaxQuantity}
+                              {poLineRule ? 'PO limit' : 'Tier'}: {li.tierMinQuantity ?? 0}-{li.tierMaxQuantity}
                             </div>
                           )}
                         </td>
                         <td style={{ padding: '12px 14px', textAlign: 'right', fontWeight: 700, color: isVariance ? 'var(--color-danger)' : 'var(--color-success)' }}>
-                          {controlRule ? (
+                          {controlRule || reviewOnly ? (
                             <span>Review</span>
                           ) : isVariance ? (
                             <div>
                               <div>{isMeasurement
                                 ? `${measuredVariance > 0 ? '+' : ''}${measuredVariance} ${li.varianceUnit ?? 'units'}`
-                                : formatCurrency(li.varianceAmount, item.currency)}</div>
-                              {li.extendedVarianceAmount !== undefined && li.billedQuantity > 1 && (
+                                : formatCurrency(
+                                  poLineRule && li.extendedVarianceAmount !== undefined
+                                    ? li.extendedVarianceAmount
+                                    : li.varianceAmount,
+                                  item.currency,
+                                )}</div>
+                              {!poLineRule && li.extendedVarianceAmount !== undefined && li.billedQuantity > 1 && (
                                 <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--color-danger)', opacity: 0.85 }}>
                                   Total: +{formatCurrency(li.extendedVarianceAmount, item.currency)}
                                 </div>
@@ -381,7 +396,9 @@ export function LineItemComparisonModal({
                           )}
                         </td>
                         <td style={{ padding: '12px 14px', textAlign: 'right' }}>
-                          {isVariance && !isMeasurement && li.variancePct != null ? (
+                          {reviewOnly ? (
+                            <span style={{ color: 'var(--text-secondary)', fontWeight: 600 }}>Review</span>
+                          ) : isVariance && !isMeasurement && li.variancePct != null ? (
                             <span
                               style={{
                                 display: 'inline-block',
@@ -428,6 +445,16 @@ export function LineItemComparisonModal({
               Reconciliation Check: <strong style={{ color: 'var(--color-success)' }}>Passed Hash Integrity</strong>
             </div>
           </div>
+
+          {mappingOpen && (
+            <CommercialTermMappingPanel
+              invoiceId={item.invoiceId}
+              onMapped={() => {
+                setMappingOpen(false);
+                onMapped?.();
+              }}
+            />
+          )}
         </div>
 
         {/* Modal Footer */}
@@ -442,6 +469,21 @@ export function LineItemComparisonModal({
             gap: '12px',
           }}
         >
+          <button
+            onClick={() => setMappingOpen((open) => !open)}
+            style={{
+              padding: '8px 18px',
+              borderRadius: 'var(--radius-sm)',
+              border: '1px solid var(--border-strong)',
+              backgroundColor: '#FFFFFF',
+              color: 'var(--color-brand)',
+              fontSize: '13px',
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            {mappingOpen ? 'Close mappings' : 'Edit item mappings'}
+          </button>
           <button
             onClick={onClose}
             style={{

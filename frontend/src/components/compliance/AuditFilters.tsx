@@ -96,7 +96,8 @@ export function AuditFilters({
             <option value="all">All Discrepancy Rules</option>
             <option value="price">Price Creep</option>
             <option value="quantity">Quantity Tier Mismatch</option>
-            <option value="missing_po">Missing PO</option>
+            <option value="missing_po">PO Control</option>
+            <option value="po_line">PO Line Mismatch</option>
             <option value="discount">Discount Omission</option>
             <option value="tax">Tax Exemption</option>
             <option value="date">Date Window Mismatch</option>
