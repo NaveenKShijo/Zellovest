@@ -33,9 +33,8 @@ export class AuthRequestError extends Error {
 }
 
 /**
- * Frictionless sandbox entry: POST /auth/demo with no body. The backend
- * finds or auto-creates the demo account and returns its JWT — visitors
- * never type (or see) any email or password.
+ * Frictionless demo entry: POST /auth/demo with no body. The dedicated
+ * demo deployment creates a temporary visitor session without credentials.
  */
 export async function demoLoginRequest(): Promise<AuthResponse> {
   const response = await fetch(`${API_BASE}/v1/auth/demo`, { method: 'POST' });

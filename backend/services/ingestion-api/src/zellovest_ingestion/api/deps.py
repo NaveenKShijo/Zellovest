@@ -3,9 +3,9 @@
 import redis
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-
 from zellovest_shared.db.models import User
 from zellovest_shared.db.session import async_session_scope
+from zellovest_shared.demo import demo_enabled, demo_user_allowed
 from zellovest_shared.security.auth import get_user_by_id
 from zellovest_shared.security.jwt import decode_token
 from zellovest_shared.workers.gcs_client import (
@@ -14,6 +14,7 @@ from zellovest_shared.workers.gcs_client import (
     GcsStorageReader,
     GcsStorageSigner,
 )
+
 from zellovest_ingestion.config import IngestionAPISettings, get_ingestion_api_settings
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -45,6 +46,10 @@ def get_gcs_signer_dep(
     settings: IngestionAPISettings = Depends(get_app_settings),
 ) -> GcsSigner:
     """Return the GCS V4 PUT signer (override with FakeGcsSigner in tests)."""
+    if demo_enabled():
+        from zellovest_ingestion.demo_documents import DemoDocumentStorage
+
+        return DemoDocumentStorage()  # type: ignore[return-value]
     return GcsStorageSigner(project=settings.google_cloud_project)
 
 
@@ -52,6 +57,10 @@ def get_gcs_reader_dep(
     settings: IngestionAPISettings = Depends(get_app_settings),
 ) -> GcsObjectReader:
     """Return the GCS object reader (override with FakeGcsReader in tests)."""
+    if demo_enabled():
+        from zellovest_ingestion.demo_documents import DemoDocumentStorage
+
+        return DemoDocumentStorage()  # type: ignore[return-value]
     return GcsStorageReader(project=settings.google_cloud_project)
 
 
@@ -73,7 +82,7 @@ async def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token."
         )
     user = await get_user_by_id(session, user_id)
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or not demo_user_allowed(user):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token."
         )

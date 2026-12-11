@@ -83,6 +83,64 @@ The development app opens at [localhost:3001](http://localhost:3001). Database m
 
 Additional members join through invitations. The production Compose configuration uses published images and Traefik; use the development file above when building locally.
 
+## Public demo
+
+The demo runs as a separate single-tenant deployment with its own database,
+Redis, search index, signing keys, and fictional data. Visitors click **Explore
+the demo** without entering credentials. Each visitor has a separate session
+and conversation history; the sample procurement records are shared and reset
+approximately every 24 hours. A reset ends active demo sessions. External
+connections and file uploads are disabled. The two sample documents can be
+viewed without a cloud storage account. Spend alerts and seat forecasts are
+provided as sample results; new cloud scans and model runs are disabled.
+
+From `backend/`, create a demo-only environment file with fresh secrets:
+
+```bash
+python3 - <<'PY'
+import base64
+import secrets
+from pathlib import Path
+
+path = Path('.env.demo')
+if path.exists():
+    raise SystemExit('.env.demo already exists; keep its existing secrets')
+values = {
+    'DEMO_JWT_SECRET_KEY': secrets.token_urlsafe(48),
+    'DEMO_CREDENTIALS_ENCRYPTION_KEY': base64.b64encode(secrets.token_bytes(32)).decode(),
+    'DEMO_MCP_SERVICE_TOKEN': secrets.token_urlsafe(48),
+    'DEMO_MCP_CONFIRMATION_SECRET': secrets.token_urlsafe(48),
+}
+path.write_text(''.join(f'{key}={value}\n' for key, value in values.items()))
+path.chmod(0o600)
+PY
+docker compose --env-file .env.demo -f docker-compose.demo.yml up --build -d
+```
+
+Open `http://localhost:3002`. The demo is bound to loopback so it can be
+placed behind an HTTPS reverse proxy on a separate demo hostname. Configure
+the proxy's client IP handling and rate limits before making it public; the
+included gateway also limits requests. Run the public demo with its own cloud
+identity that cannot access developer or customer resources, and block access
+to host cloud credentials from the containers. Use separate, restricted demo-provider
+credentials if AI answers are desired: add `DEMO_GROQ_API_KEY` or
+`DEMO_OPENAI_API_KEY` to `.env.demo`, set a provider spending limit, and
+recreate the demo containers. AI and document search depend on their provider
+and index configuration; no developer credentials or real integrations are
+copied into the demo. The demo must remain isolated from all real data and
+must not be used to collect private visitor information.
+
+To reset the shared sample data immediately, run:
+
+```bash
+docker compose --env-file .env.demo -f docker-compose.demo.yml run --rm demo-seed python /app/scripts/seed_demo.py --reset
+```
+
+The reset script checks the demo mode, database name, database role, and
+absence of real users before deleting data. The public demo endpoint is
+disabled in normal deployments. To link to a hosted demo from the regular
+login page, set `NEXT_PUBLIC_DEMO_URL` when building that frontend image.
+
 ## Further reading
 
 - [PRD](PRD.md): product vision, business rules, and full feature scope.

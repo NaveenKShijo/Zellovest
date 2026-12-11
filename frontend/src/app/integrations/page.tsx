@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useAuth } from '@/contexts/AuthContext';
 import {
   clearCachedIntegrationStatuses,
   disconnectedIntegration,
@@ -51,6 +52,7 @@ function formatWatchExpiry(expiration?: string | null): string | null {
 }
 
 export default function IntegrationsPage() {
+  const { user } = useAuth();
   const tenantId = 'default-org';
 
   const initialCache = getCachedIntegrationStatuses(tenantId);
@@ -326,7 +328,7 @@ export default function IntegrationsPage() {
       });
       window.history.replaceState({}, document.title, window.location.pathname);
     }
-  }, []);
+  }, [checkStatus]);
 
   // Single Sync Now for Ramp: schedules both entities sequentially and
   // reports one combined result instead of two separate buttons.
@@ -496,10 +498,11 @@ export default function IntegrationsPage() {
           Data Ingestion & Integrations
         </h1>
         <p style={{ color: 'var(--text-secondary)', fontSize: '13.5px', marginTop: '3px' }}>
-          Manage corporate card feeds, accounts payable bills, and external data pipelines.
+          {user?.isDemo ? 'External connections are unavailable in the demo. Explore the sample data already provided.' : 'Manage corporate card feeds, accounts payable bills, and external data pipelines.'}
         </p>
       </div>
 
+      <fieldset disabled={user?.isDemo} style={{ border: 0, padding: 0, margin: 0, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '24px' }}>
       {bannerNotice && (
         <div
           style={{
@@ -1398,6 +1401,7 @@ export default function IntegrationsPage() {
           </div>
         </div>
       </div>
+      </fieldset>
     </div>
   );
 }

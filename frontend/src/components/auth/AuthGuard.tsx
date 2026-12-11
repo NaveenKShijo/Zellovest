@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect } from 'react';
-import { usePathname } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import { useAuth } from '@/contexts/AuthContext';
 
 /** Routes that render without a session (login, invite claim, password recovery). */
@@ -23,6 +23,7 @@ function isPublicRoute(pathname: string): boolean {
  */
 export function AuthGuard({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const router = useRouter();
   const { isAuthenticated, isLoading } = useAuth();
 
   const isPublic = isPublicRoute(pathname || '/');
@@ -30,9 +31,9 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!isLoading && !isAuthenticated && !isPublic) {
       // Replace so the protected route does not linger in history.
-      window.location.assign('/login');
+      router.replace('/login');
     }
-  }, [isLoading, isAuthenticated, isPublic]);
+  }, [isLoading, isAuthenticated, isPublic, router]);
 
   // Public routes render as-is (login/invite pages manage their own layout).
   if (isPublic) {

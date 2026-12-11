@@ -49,10 +49,6 @@ export function LineItemComparisonModal({
     };
   }, [api, isOpen, item?.id]);
 
-  useEffect(() => {
-    setMappingOpen(false);
-  }, [item?.id]);
-
   if (!isOpen || !item) return null;
 
   const loadingPacket = !packetState || packetState.exceptionId !== item.id;

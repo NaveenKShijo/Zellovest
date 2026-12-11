@@ -7,7 +7,7 @@ Single-tenant, invite-only onboarding (public signup removed):
 - ``POST /auth/refresh`` — exchange a valid refresh JWT for a new pair
   (access + refresh) without re-entering credentials.
 - ``POST /auth/demo`` (public, no credentials) — one-click sandbox entry:
-  finds or auto-creates the demo account and returns its JWT pair. The
+  creates a temporary visitor in the dedicated demo database. The
   demo account explores but cannot invite (``is_demo`` guard below).
 - ``GET /auth/me`` — profile of the Bearer-token holder.
 - ``POST /auth/invites`` (authenticated, non-demo) — invite a teammate;
@@ -29,8 +29,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.security import HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
 from zellovest_shared.db.models import Invitation, User
+from zellovest_shared.demo import (
+    DemoUnavailableError,
+    create_demo_visitor,
+    demo_enabled,
+    demo_user_allowed,
+)
 from zellovest_shared.logging_conf import get_logger
 from zellovest_shared.security.auth import (
     DEFAULT_INVITE_TTL_DAYS,
@@ -49,6 +54,7 @@ from zellovest_shared.security.jwt import (
     decode_token,
 )
 from zellovest_shared.security.passwords import verify_password
+
 from zellovest_procurement.api.deps import get_current_user, get_db_session
 from zellovest_procurement.schemas.auth import (
     AuthResponse,
@@ -88,40 +94,6 @@ def _to_user_response(user: User) -> UserResponse:
     )
 
 
-def _demo_email() -> str:
-    """Sandbox identity (env-overridable, documented default)."""
-    from zellovest_shared.security.auth import normalize_email as _normalize
-
-    return _normalize(os.environ.get("DEMO_EMAIL", "demo@zellovest.ai"))
-
-
-async def _get_or_create_demo_user(session: AsyncSession) -> User:
-    """Find the demo account, auto-creating it on first sandbox entry.
-
-    The password is a random untyped secret: nobody logs in *as* the demo
-    with credentials — entry is only via ``POST /auth/demo``, which needs
-    no password. A pre-existing row with the demo email (e.g. seeded by
-    ``scripts/seed_user.py --demo``) is adopted and flagged ``is_demo``.
-    """
-    import secrets as _secrets
-
-    email = _demo_email()
-    user = await get_user_by_email(session, email)
-    if user is None:
-        user = await create_user(
-            session,
-            email=email,
-            password=_secrets.token_urlsafe(32),
-            name="Demo Explorer",
-        )
-        await session.commit()
-        await session.refresh(user)
-    if not getattr(user, "is_demo", False):
-        user.is_demo = True  # type: ignore[attr-defined]
-        await session.commit()
-    return user
-
-
 def _expiry_minutes() -> int:
     """Read JWT expiry from app settings (defaults to 60)."""
     try:
@@ -148,7 +120,7 @@ async def login(
     email = normalize_email(body.email)
     user = await get_user_by_email(session, email)
     password_ok = user is not None and verify_password(body.password, user.password_hash)
-    if user is None or not user.is_active or not password_ok:
+    if user is None or not user.is_active or not demo_user_allowed(user) or not password_ok:
         # Identical message either way: prevents email enumeration.
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password."
@@ -167,15 +139,17 @@ async def login(
 async def demo_login(
     session: AsyncSession = Depends(get_db_session),
 ) -> AuthResponse:
-    """One-click sandbox entry (public, no credentials, no friction).
-
-    Finds or auto-creates the demo account and returns its JWT, so the
-    frontend demo button never needs an email, a password, or a seeded
-    row to exist beforehand. Rate-limiting this endpoint is future work;
-    the demo account itself is fenced by the ``is_demo`` invite guard.
-    """
-    user = await _get_or_create_demo_user(session)
-    logger.info("demo_session_issued", email=user.email)
+    """Issue a demo session only on a deployment configured for it."""
+    if not demo_enabled():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found.")
+    try:
+        user = await create_demo_visitor(session)
+    except DemoUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The demo is temporarily unavailable.",
+        ) from exc
+    logger.info("demo_session_issued", user_id=str(user.id))
     token = create_user_access_token(str(user.id), user.email, user.tenant_id, user.role)
     return AuthResponse(
         access_token=token,
@@ -220,7 +194,7 @@ async def refresh_token(
     # Confirm the user still exists and is active (revocation without a
     # denylist: deactivated users can't refresh even with a valid token).
     user = await get_user_by_id(session, user_id)
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or not demo_user_allowed(user):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Account not found or inactive. Please sign in again.",

@@ -1,0 +1,189 @@
+name: zellovest-demo
+
+# Dedicated, disposable demo deployment. It never loads backend/.env or mounts
+# the developer's cloud credentials. Use a separate host name for public access.
+x-demo-env: &demo-env
+  ZELLOVEST_DEMO_MODE: "true"
+  DATABASE_URL: postgresql+psycopg://zellovest_demo:demo@postgres:5432/zellovest_demo
+  ASYNC_DATABASE_URL: postgresql+asyncpg://zellovest_demo:demo@postgres:5432/zellovest_demo
+  REDIS_URL: redis://redis:6379/0
+  QDRANT_URL: http://qdrant:6333
+  JWT_SECRET_KEY: ${DEMO_JWT_SECRET_KEY:?Set DEMO_JWT_SECRET_KEY in .env.demo}
+  CREDENTIALS_ENCRYPTION_KEY: ${DEMO_CREDENTIALS_ENCRYPTION_KEY:?Set DEMO_CREDENTIALS_ENCRYPTION_KEY in .env.demo}
+  MCP_SERVICE_TOKEN: ${DEMO_MCP_SERVICE_TOKEN:?Set DEMO_MCP_SERVICE_TOKEN in .env.demo}
+  MCP_CONFIRMATION_SECRET: ${DEMO_MCP_CONFIRMATION_SECRET:?Set DEMO_MCP_CONFIRMATION_SECRET in .env.demo}
+  RAMP_CLIENT_ID: ""
+  RAMP_CLIENT_SECRET: ""
+  RAMP_AUTH_URL: https://demo.ramp.com/v1/authorize
+  RAMP_TOKEN_URL: https://demo-api.ramp.com/developer/v1/token
+  RAMP_API_BASE_URL: https://demo-api.ramp.com
+  RAMP_REDIRECT_URI: ""
+  RAMP_WEBHOOK_SECRET: ""
+  OKTA_WEBHOOK_SECRET: ""
+  OKTA_REDIRECT_URI: ""
+  GCS_RAW_BUCKET: demo-local-documents
+  GOOGLE_APPLICATION_CREDENTIALS: ""
+  HF_HUB_OFFLINE: "1"
+  ERP_BASE_URL: ""
+  ERP_API_TOKEN: ""
+  SLACK_BOT_TOKEN: ""
+  SLACK_SEARCH_TOKEN: ""
+  SMTP_HOST: ""
+  EMAIL_SMTP_HOST: ""
+  GROQ_API_KEY: ${DEMO_GROQ_API_KEY:-}
+  OPENAI_API_KEY: ${DEMO_OPENAI_API_KEY:-}
+
+x-demo-migration-image: &demo-migration-image
+  image: zellovest-demo-migrate:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: zellovest_demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: zellovest_demo
+    volumes: [demo_pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zellovest_demo -d zellovest_demo"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    volumes: [demo_qdrant:/qdrant/storage]
+    restart: unless-stopped
+
+  migrate:
+    <<: *demo-migration-image
+    environment: *demo-env
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: "no"
+
+  demo-seed:
+    <<: *demo-migration-image
+    environment: *demo-env
+    volumes: ["./scripts:/app/scripts:ro"]
+    command: ["python", "/app/scripts/seed_demo.py"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    restart: "no"
+
+  demo-reset:
+    <<: *demo-migration-image
+    environment: *demo-env
+    volumes: ["./scripts:/app/scripts:ro"]
+    command: ["sh", "-c", "while true; do python /app/scripts/seed_demo.py --reset-if-due || exit 1; sleep 900; done"]
+    depends_on:
+      demo-seed: {condition: service_completed_successfully}
+    restart: unless-stopped
+
+  ingestion-api:
+    build:
+      context: .
+      dockerfile: services/ingestion-api/Dockerfile
+    environment:
+      <<: *demo-env
+      SERVICE_NAME: ingestion-api
+    depends_on:
+      demo-seed: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+
+  agentic-reasoning:
+    build:
+      context: .
+      dockerfile: services/agentic-reasoning/Dockerfile
+    environment:
+      <<: *demo-env
+      SERVICE_NAME: agentic-reasoning
+      MCP_PROCUREMENT_URL: http://mcp-procurement:8101/mcp
+      MCP_DOCUMENT_URL: http://mcp-documents:8102/mcp
+      MCP_EXTERNAL_URL: http://mcp-external:8103/mcp
+    depends_on:
+      demo-seed: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+      mcp-procurement: {condition: service_started}
+      mcp-documents: {condition: service_started}
+      mcp-external: {condition: service_started}
+    restart: unless-stopped
+
+  mcp-procurement:
+    build:
+      context: .
+      dockerfile: services/mcp-servers/Dockerfile
+    environment: *demo-env
+    command: ["uvicorn", "zellovest_mcp.main_procurement:app", "--host", "0.0.0.0", "--port", "8101"]
+    depends_on:
+      demo-seed: {condition: service_completed_successfully}
+    restart: unless-stopped
+
+  mcp-documents:
+    build:
+      context: .
+      dockerfile: services/mcp-servers/Dockerfile
+    environment: *demo-env
+    command: ["uvicorn", "zellovest_mcp.main_documents:app", "--host", "0.0.0.0", "--port", "8102"]
+    depends_on:
+      demo-seed: {condition: service_completed_successfully}
+      qdrant: {condition: service_started}
+    restart: unless-stopped
+
+  mcp-external:
+    build:
+      context: .
+      dockerfile: services/mcp-servers/Dockerfile
+    environment: *demo-env
+    command: ["uvicorn", "zellovest_mcp.main_external:app", "--host", "0.0.0.0", "--port", "8103"]
+    depends_on:
+      demo-seed: {condition: service_completed_successfully}
+    restart: unless-stopped
+
+  worker-analytics:
+    build:
+      context: .
+      dockerfile: services/workers/Dockerfile
+    environment: *demo-env
+    command: ["celery", "-A", "zellovest_workers.celery_app.celery_app", "worker", "-Q", "analytics_tasks", "--loglevel=info", "--concurrency=1"]
+    depends_on:
+      demo-seed: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ../frontend
+      args:
+        NEXT_PUBLIC_DEMO_MODE: "true"
+        NEXT_PUBLIC_ORGANIZATION_NAME: Linden Systems Demo
+    depends_on:
+      ingestion-api: {condition: service_started}
+      agentic-reasoning: {condition: service_started}
+    restart: unless-stopped
+
+  gateway:
+    image: nginx:1.27-alpine
+    ports: ["127.0.0.1:${DEMO_PORT:-3002}:80"]
+    volumes: ["./demo-nginx.conf:/etc/nginx/nginx.conf:ro"]
+    depends_on:
+      frontend: {condition: service_started}
+    restart: unless-stopped
+
+volumes:
+  demo_pgdata:
+  demo_qdrant:

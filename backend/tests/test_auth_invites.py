@@ -473,28 +473,30 @@ def test_invite_token_hash_roundtrip():  # type: ignore[no-untyped-def]
 # --- Frictionless demo entry ---------------------------------------------------
 
 
-def test_demo_login_auto_creates_account(client, monkeypatch):  # type: ignore[no-untyped-def]
-    """POST /auth/demo with an empty DB creates the sandbox account (no credentials)."""
-    monkeypatch.setattr(auth_module, "create_user_access_token", lambda *a, **k: "demo-jwt")
+def test_demo_login_is_disabled_by_default(client, monkeypatch):  # type: ignore[no-untyped-def]
+    """A normal deployment never issues public demo sessions."""
+    monkeypatch.delenv("ZELLOVEST_DEMO_MODE", raising=False)
     session = FakeSession(execute_value=None)
     cleanup = _override_db(client, session)
     try:
         response = client.post("/api/v1/auth/demo")
     finally:
         cleanup()
-    assert response.status_code == 200
-    body = response.json()
-    assert body["access_token"] == "demo-jwt"
-    assert body["user"]["is_demo"] is True
-    assert len(session.added) == 1
-    assert session.added[0].email == "demo@zellovest.ai"
-    assert session.added[0].is_demo is True
+    assert response.status_code == 404
+    assert session.added == []
 
 
-def test_demo_login_reuses_existing_account(client, monkeypatch):  # type: ignore[no-untyped-def]
-    """Second demo click returns the existing row without inserting."""
-    existing = _member(email="demo@zellovest.ai")
+def test_demo_login_returns_visitor_session(client, monkeypatch):  # type: ignore[no-untyped-def]
+    """Public entry returns the newly provisioned visitor's session."""
+    monkeypatch.setenv("ZELLOVEST_DEMO_MODE", "true")
+    existing = _member(email="visitor@demo.invalid")
     existing.is_demo = True
+
+    async def make_visitor(_session):  # type: ignore[no-untyped-def]
+        """Return a prepared demo visitor."""
+        return existing
+
+    monkeypatch.setattr(auth_module, "create_demo_visitor", make_visitor)
     monkeypatch.setattr(auth_module, "create_user_access_token", lambda *a, **k: "demo-jwt")
     session = FakeSession(execute_value=existing)
     cleanup = _override_db(client, session)
@@ -503,6 +505,7 @@ def test_demo_login_reuses_existing_account(client, monkeypatch):  # type: ignor
     finally:
         cleanup()
     assert response.status_code == 200
+    assert response.json()["user"]["is_demo"] is True
     assert session.added == []
 
 

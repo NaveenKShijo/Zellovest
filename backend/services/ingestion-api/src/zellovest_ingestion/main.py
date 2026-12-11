@@ -26,6 +26,7 @@ from zellovest_procurement.api.routers.decision_feed import router as decision_f
 from zellovest_procurement.api.routers.maverick import router as maverick_router
 from zellovest_procurement.api.routers.savings import router as savings_router
 from zellovest_procurement.api.routers.workflows import router as workflows_router
+from zellovest_shared.demo import blocked_demo_ingestion_request, demo_enabled
 from zellovest_shared.logging_conf import configure_logging, get_logger
 
 from zellovest_ingestion.api.routers import (
@@ -82,7 +83,22 @@ def create_app(settings=None) -> FastAPI:
 
     @app.middleware("http")
     async def correlation_id_middleware(request: Request, call_next):
+        """Attach a request ID and enforce the public demo's service boundary."""
         request_id = request.headers.get("X-Request-Id", uuid.uuid4().hex)
+        if demo_enabled() and blocked_demo_ingestion_request(request.url.path, request.method):
+            logger.info(
+                "demo_external_action_blocked", path=request.url.path, method=request.method
+            )
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": (
+                        "This operation is unavailable in the demo. "
+                        "Explore the sample data instead."
+                    )
+                },
+                headers={"X-Request-Id": request_id},
+            )
         response = await call_next(request)
         response.headers["X-Request-Id"] = request_id
         return response

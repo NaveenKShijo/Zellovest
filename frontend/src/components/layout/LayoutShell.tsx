@@ -5,6 +5,7 @@ import { Sidebar } from './Sidebar';
 import { Header } from './Header';
 import { Breadcrumbs } from './Breadcrumbs';
 import { AlertBanner } from '@/components/ui/AlertBanner';
+import { useAuth } from '@/contexts/AuthContext';
 
 /**
  * LayoutShell: The permanent master administrative frame.
@@ -15,6 +16,7 @@ import { AlertBanner } from '@/components/ui/AlertBanner';
  */
 
 export function LayoutShell({ children }: { children: React.ReactNode }) {
+  const { user } = useAuth();
   return (
     <div
       style={{
@@ -49,6 +51,11 @@ export function LayoutShell({ children }: { children: React.ReactNode }) {
         {/* System Announcements & Alerts (if any) */}
         <div style={{ flexShrink: 0 }}>
           <AlertBanner />
+          {user?.isDemo && (
+            <div role="status" style={{ backgroundColor: '#fff4e5', color: '#684018', padding: '8px 32px', fontSize: '12px' }}>
+              Demo workspace · Sample data is shared and resets daily. Connections and uploads are unavailable. Please don’t enter private information.
+            </div>
+          )}
         </div>
 
         {/* Stationary Pinned Breadcrumbs */}

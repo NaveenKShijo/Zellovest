@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Image from 'next/image';
 import { Document, Page, pdfjs } from 'react-pdf';
 import { useApi } from '@/lib/api';
 import { useAuth } from '@/contexts/AuthContext';
@@ -472,10 +473,13 @@ export function ProvenancePdfViewer({
                         </p>
                     </div>
                 ) : isImageFile ? (
-                    <img
+                    <Image
                         src={url}
                         alt={filename}
-                        style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain' }}
+                        fill
+                        sizes="100vw"
+                        unoptimized
+                        style={{ objectFit: 'contain' }}
                     />
                 ) : isPdfFile ? (
                     <div style={{ position: 'relative', display: 'inline-block', maxWidth: '100%', lineHeight: 0 }}>

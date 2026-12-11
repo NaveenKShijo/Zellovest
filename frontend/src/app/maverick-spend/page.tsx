@@ -269,7 +269,7 @@ export default function MaverickSpendPage() {
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
           <button
             onClick={handleTriggerScan}
-            disabled={isScanning}
+            disabled={isScanning || user?.isDemo}
             style={{
               padding: '8px 14px',
               fontSize: '12.5px',
@@ -278,13 +278,14 @@ export default function MaverickSpendPage() {
               border: '1px solid var(--border-subtle)',
               backgroundColor: '#FFFFFF',
               color: 'var(--text-primary)',
-              cursor: isScanning ? 'not-allowed' : 'pointer',
+              cursor: isScanning || user?.isDemo ? 'not-allowed' : 'pointer',
+              opacity: user?.isDemo ? 0.6 : 1,
               display: 'flex',
               alignItems: 'center',
               gap: '6px',
               boxShadow: 'var(--shadow-sm)',
             }}
-            title="Scan recent card transactions for potential maverick SaaS spend"
+            title={user?.isDemo ? 'Sample scan results are already available in the demo' : 'Scan recent card transactions for potential maverick SaaS spend'}
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="11" cy="11" r="8" />
@@ -294,7 +295,7 @@ export default function MaverickSpendPage() {
           </button>
           <button
             onClick={handleRefreshApprovedSoftware}
-            disabled={isRefreshingProducts}
+            disabled={isRefreshingProducts || user?.isDemo}
             style={{
               padding: '8px 14px',
               fontSize: '12.5px',
@@ -303,10 +304,11 @@ export default function MaverickSpendPage() {
               border: '1px solid var(--border-subtle)',
               backgroundColor: '#FFFFFF',
               color: 'var(--text-primary)',
-              cursor: isRefreshingProducts ? 'not-allowed' : 'pointer',
+              cursor: isRefreshingProducts || user?.isDemo ? 'not-allowed' : 'pointer',
+              opacity: user?.isDemo ? 0.6 : 1,
               boxShadow: 'var(--shadow-sm)',
             }}
-            title="Index active contract products for semantic matching"
+            title={user?.isDemo ? 'Sample matches are already available in the demo' : 'Index active contract products for semantic matching'}
           >
             {isRefreshingProducts ? 'Refreshing...' : 'Refresh Approved Software'}
           </button>

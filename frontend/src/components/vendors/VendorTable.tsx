@@ -99,32 +99,32 @@ export function VendorTable({
       <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
         <thead>
           <tr style={{ backgroundColor: 'var(--bg-surface-tint)', borderBottom: '1px solid var(--border-subtle)' }}>
-            <th style={{ padding: '12px 16px', textAlign: 'left', fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap', cursor: onSort ? 'pointer' : 'default' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+            <th style={{ padding: '12px 16px', textAlign: 'left', fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+              <button type="button" disabled={!onSort} onClick={() => handleSort('canonicalName')} style={{ backgroundColor: 'transparent', border: 'none', padding: 0, color: 'inherit', font: 'inherit', cursor: onSort ? 'pointer' : 'default', display: 'flex', alignItems: 'center', gap: '4px' }}>
                 Vendor
                 {renderSortIcon('canonicalName')}
-              </div>
+              </button>
             </th>
-            <th style={{ padding: '12px 16px', textAlign: 'left', fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap', cursor: onSort ? 'pointer' : 'default' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+            <th style={{ padding: '12px 16px', textAlign: 'left', fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+              <button type="button" disabled={!onSort} onClick={() => handleSort('categories')} style={{ backgroundColor: 'transparent', border: 'none', padding: 0, color: 'inherit', font: 'inherit', cursor: onSort ? 'pointer' : 'default', display: 'flex', alignItems: 'center', gap: '4px' }}>
                 Category
                 {renderSortIcon('categories')}
-              </div>
+              </button>
             </th>
-            <th style={{ padding: '12px 16px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap', width: '160px', cursor: onSort ? 'pointer' : 'default' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '4px' }}>
+            <th style={{ padding: '12px 16px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap', width: '160px' }}>
+              <button type="button" disabled={!onSort} onClick={() => handleSort('annualSpend')} style={{ backgroundColor: 'transparent', border: 'none', padding: 0, color: 'inherit', font: 'inherit', cursor: onSort ? 'pointer' : 'default', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '4px', width: '100%' }}>
                 Annual Spend
                 {renderSortIcon('annualSpend')}
-              </div>
+              </button>
             </th>
             <th style={{ padding: '12px 16px', textAlign: 'center', fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap', width: '140px' }}>
               Active Contracts
             </th>
-            <th style={{ padding: '12px 16px', textAlign: 'center', fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap', width: '140px', cursor: onSort ? 'pointer' : 'default' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}>
+            <th style={{ padding: '12px 16px', textAlign: 'center', fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap', width: '140px' }}>
+              <button type="button" disabled={!onSort} onClick={() => handleSort('status')} style={{ backgroundColor: 'transparent', border: 'none', padding: 0, color: 'inherit', font: 'inherit', cursor: onSort ? 'pointer' : 'default', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px', width: '100%' }}>
                 Status
                 {renderSortIcon('status')}
-              </div>
+              </button>
             </th>
             <th style={{ padding: '12px 16px', textAlign: 'right', fontWeight: 600, color: 'var(--text-secondary)', whiteSpace: 'nowrap', width: '80px' }}>
               Actions

@@ -19,7 +19,7 @@ interface TabNavigationProps {
   onTabChange?: (tabKey: TabConfig['key']) => void;
 }
 
-export function TabNavigation({ tabs, vendorId, activeTab, onTabChange }: TabNavigationProps) {
+export function TabNavigation({ tabs, activeTab, onTabChange }: TabNavigationProps) {
   const pathname = usePathname();
 
   const isClientTabMode = !!onTabChange;

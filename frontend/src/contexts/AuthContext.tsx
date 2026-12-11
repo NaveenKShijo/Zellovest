@@ -25,8 +25,8 @@ import {
  *   visible for learning; production-hardening would move it to an
  *   httpOnly cookie to block XSS exfiltration).
  * - Single role in V1: every authenticated user is Procurement Team Member.
- * - No public signup: accounts come from the seed script (first/demo
- *   user) or from claiming an invite link.
+ * - Members use setup or invitations. The dedicated demo deployment can
+ *   issue a temporary visitor session without requiring credentials.
  * - ACCESS TOKEN REFRESH: before the access token expires, the client
  *   silently swaps the refresh token for a new token pair via
  *   POST /auth/refresh. A stored session whose access token has already

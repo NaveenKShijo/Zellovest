@@ -14,12 +14,13 @@ from contextlib import asynccontextmanager
 import redis
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from zellovest_shared.demo import blocked_demo_agentic_request, demo_enabled
+from zellovest_shared.logging_conf import configure_logging, get_logger
 
 from zellovest_agentic.agent import ActionService, AskAIAgent, ProcurementInvestigationAgent
 from zellovest_agentic.api.routers import ask_ai, investigations, negotiation, rag, tools
 from zellovest_agentic.config import get_agentic_reasoning_settings
 from zellovest_agentic.mcp import McpPool
-from zellovest_shared.logging_conf import configure_logging, get_logger
 
 configure_logging()
 logger = get_logger(__name__)
@@ -64,6 +65,7 @@ def create_app(settings=None) -> FastAPI:
 
     @app.middleware("http")
     async def correlation_id_middleware(request: Request, call_next):
+        """Attach a request ID and guard cloud jobs in the demo deployment."""
         requested_id = request.headers.get("X-Request-Id", "")
         request_id = (
             requested_id
@@ -71,6 +73,17 @@ def create_app(settings=None) -> FastAPI:
             else uuid.uuid4().hex
         )
         request.state.request_id = request_id
+        if demo_enabled() and blocked_demo_agentic_request(request.url.path, request.method):
+            logger.info("demo_cloud_job_blocked", path=request.url.path, method=request.method)
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": (
+                        "This operation is unavailable in the demo. Sample results are provided."
+                    )
+                },
+                headers={"X-Request-Id": request_id},
+            )
         response = await call_next(request)
         response.headers["X-Request-Id"] = request_id
         return response

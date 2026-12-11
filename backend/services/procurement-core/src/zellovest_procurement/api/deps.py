@@ -3,9 +3,9 @@
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
-
 from zellovest_shared.db.models import User
 from zellovest_shared.db.session import get_async_db_session
+from zellovest_shared.demo import demo_user_allowed
 from zellovest_shared.security.auth import get_user_by_id
 from zellovest_shared.security.jwt import decode_token
 
@@ -42,7 +42,7 @@ async def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token."
         )
     user = await get_user_by_id(session, user_id)
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or not demo_user_allowed(user):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token."
         )
@@ -62,6 +62,6 @@ async def get_optional_user(
         if not user_id or payload.token_type == "refresh":
             return None
         user = await get_user_by_id(session, user_id)
-        return user if (user and user.is_active) else None
+        return user if (user and user.is_active and demo_user_allowed(user)) else None
     except Exception:
         return None

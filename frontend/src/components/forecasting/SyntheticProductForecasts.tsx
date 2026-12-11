@@ -3,11 +3,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useApi, type SyntheticForecastLine } from '@/lib/api';
 import { forecastWindow } from '@/lib/syntheticForecastWindows';
+import { useAuth } from '@/contexts/AuthContext';
 import styles from '@/app/licenses/licenses.module.css';
 
 /** Calculate and display saved forecasts for the demo product scenarios. */
 export function SyntheticProductForecasts({ contractId }: { contractId?: string }) {
   const api = useApi();
+  const { user } = useAuth();
   const [lines, setLines] = useState<SyntheticForecastLine[]>([]);
   const [task, setTask] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -63,8 +65,8 @@ export function SyntheticProductForecasts({ contractId }: { contractId?: string 
     </div>)}
   </div> : <p className={styles.muted}>No contract lines in this window.</p>;
   return <div className={styles.page}>
-    <div className={styles.notice}>Demo forecasts use a simulated organization of approximately 100 employees, synthetic assignments and usage, and assumed prices and penalties. Seat counts do not describe your organization’s actual usage.</div>
-    <div className={styles.actions}><button className={styles.primary} type="button" onClick={calculate} disabled={starting || !!task}>{task || starting ? 'Calculating…' : 'Calculate demo forecasts'}</button><button className={styles.secondary} type="button" onClick={() => void load()}>Reload results</button></div>
+    <div className={styles.notice}>{user?.isDemo ? 'These sample forecasts are provided for the demo. New forecasts are unavailable in this workspace.' : 'Demo forecasts use a simulated organization of approximately 100 employees, synthetic assignments and usage, and assumed prices and penalties. Seat counts do not describe your organization’s actual usage.'}</div>
+    <div className={styles.actions}><button className={styles.primary} type="button" onClick={calculate} disabled={starting || !!task || user?.isDemo}>{task || starting ? 'Calculating…' : 'Calculate demo forecasts'}</button><button className={styles.secondary} type="button" onClick={() => void load()}>Reload results</button></div>
     {message && <div className={styles.notice} role={error ? 'alert' : 'status'}>{message}</div>}
     {loadError && <div className={styles.notice} role="alert">Could not load contract lines: {loadError}</div>}
     {loading ? <p>Loading contract lines…</p> : loadError ? null : contractId ? section(lines) : [30, 60, 90, 120].map((limit) => <section className={styles.card} key={limit}><h2>{limit === 30 ? 'Next 30 days' : `${limit - 29}–${limit} days`}</h2>{section(lines.filter((line) => forecastWindow(line.days_until_renewal) === limit))}</section>)}

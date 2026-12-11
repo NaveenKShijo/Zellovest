@@ -46,6 +46,7 @@ export default function AssistantPage() {
 function AssistantContent() {
   const api = useApi();
   const { notify } = useToast();
+  const notifyInfo = notify.info;
   const searchParams = useSearchParams();
 
   // Scope & Vendor State
@@ -248,7 +249,7 @@ function AssistantContent() {
   };
 
   // 5. Ask Question via Real-Time SSE Streaming
-  const ask = async (value = question, actionContext?: AskActionContext) => {
+  const ask = useCallback(async (value = question, actionContext?: AskActionContext) => {
     const trimmed = value.trim();
     if (!trimmed || isAsking || isLoadingHistory) return;
     const generation = ++requestGeneration.current;
@@ -396,7 +397,7 @@ function AssistantContent() {
         message.message_id === userMsgId ? { ...message, status: 'interrupted' } : message
       ));
       if (abortController.signal.aborted && !requestTimedOut) {
-        notify.info('Response stopped', 'You can retry the question.');
+        notifyInfo('Response stopped', 'You can retry the question.');
         return;
       }
       const message = requestTimedOut
@@ -421,7 +422,7 @@ function AssistantContent() {
         abortControllerRef.current = null;
       }
     }
-  };
+  }, [activeConversationId, api, isAsking, isLoadingHistory, notifyInfo, question, vendorId, vendors]);
 
   useEffect(() => {
     askRef.current = ask;

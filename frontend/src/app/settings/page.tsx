@@ -68,7 +68,7 @@ export default function SettingsPage() {
           <div><strong>Organization:</strong> {user?.organizationName}</div>
           <div><strong>Role:</strong> {user?.role}</div>
           <div><strong>Department:</strong> {user?.department}</div>
-          <div><strong>Identity Provider:</strong> Local authentication (email + password, PBKDF2 + JWT)</div>
+          <div><strong>Identity:</strong> {user?.isDemo ? 'Temporary demo session' : 'Local authentication'}</div>
         </div>
       </div>
 
@@ -85,12 +85,13 @@ export default function SettingsPage() {
           Invite a teammate
         </h2>
         <p style={{ fontSize: '13px', color: 'var(--text-secondary)', marginBottom: '16px' }}>
-          There is no public signup — new members join through your invite link (single-use, expires in 7 days).
+          {user?.isDemo ? 'Invitations are unavailable in the demo workspace.' : 'There is no public signup — new members join through your invite link (single-use, expires in 7 days).'}
         </p>
 
         <form onSubmit={onInvite} style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
           <input
             type="email"
+            disabled={user?.isDemo}
             required
             value={inviteEmail}
             onChange={(e) => setInviteEmail(e.target.value)}
@@ -99,7 +100,7 @@ export default function SettingsPage() {
           />
           <button
             type="submit"
-            disabled={isInviting}
+            disabled={isInviting || user?.isDemo}
             style={{
               padding: '11px 20px',
               borderRadius: 'var(--radius-md)',
@@ -107,8 +108,8 @@ export default function SettingsPage() {
               color: '#FFFFFF',
               fontSize: '14px',
               fontWeight: 700,
-              opacity: isInviting ? 0.7 : 1,
-              cursor: isInviting ? 'wait' : 'pointer',
+              opacity: isInviting || user?.isDemo ? 0.6 : 1,
+              cursor: user?.isDemo ? 'not-allowed' : isInviting ? 'wait' : 'pointer',
             }}
           >
             {isInviting ? 'Creating…' : 'Create invite link'}

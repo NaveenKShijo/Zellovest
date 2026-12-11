@@ -45,6 +45,7 @@ from zellovest_shared.db.transact import (
     Invoice,
     PurchaseOrder,
 )
+from zellovest_shared.demo import demo_enabled
 from zellovest_shared.logging_conf import get_logger
 from zellovest_shared.mcp_confirmation import (
     ConfirmationError,
@@ -633,6 +634,8 @@ async def start_human_review_workflow(context, arguments: dict[str, Any]) -> dic
 @external.tool("send_slack_message")
 async def send_slack_message(context, arguments: dict[str, Any]) -> dict[str, Any]:
     """Send an internal Slack notification with dry-run and idempotency."""
+    if demo_enabled() and not arguments.get("dry_run", True):
+        raise ToolError(ErrorCode.FORBIDDEN, "Sending Slack messages is unavailable in the demo")
     idempotency_key = arguments["idempotency_key"]
     channel = arguments["channel"]
     text = arguments["text"]
@@ -738,6 +741,8 @@ async def send_email(context, arguments: dict[str, Any]) -> dict[str, Any]:
     The email body and recipients are exactly what the confirmation token
     signs; any edit after confirmation invalidates the token.
     """
+    if demo_enabled() and not arguments.get("dry_run", True):
+        raise ToolError(ErrorCode.FORBIDDEN, "Sending email is unavailable in the demo")
     idempotency_key = arguments["idempotency_key"]
     recipients = list(arguments["to"])
     subject = arguments["subject"]

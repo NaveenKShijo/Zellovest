@@ -1,5 +1,4 @@
 import { NextResponse } from "next/server";
-import type { NextRequest } from "next/server";
 
 /**
  * Custom-auth middleware (replaces Asgardeo/WSO2 protectRoute).
@@ -10,7 +9,7 @@ import type { NextRequest } from "next/server";
  * This middleware stays as a passthrough so static/route matching keeps
  * working without an external identity provider round-trip.
  */
-export default function middleware(_req: NextRequest) {
+export default function middleware() {
   return NextResponse.next();
 }
 

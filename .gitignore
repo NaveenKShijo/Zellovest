@@ -11,13 +11,15 @@ wheels/
 
 # Local secrets (never commit real credentials)
 backend/.env
+backend/.env.demo
 
 .freebuff
 .agents
 .gemini
 .pytest_cache
 
-backend/scripts/
+backend/scripts/*
+!backend/scripts/seed_demo.py
 
 # Python tooling and test output
 .mypy_cache/

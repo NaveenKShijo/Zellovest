@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useCallback } from 'react';
+import React, { useState } from 'react';
 import { UploadFile, UploadStatus } from '@/types';
 
 const STATUS_LABELS: Record<UploadStatus, string> = {

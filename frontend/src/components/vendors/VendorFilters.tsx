@@ -37,7 +37,7 @@ export interface VendorFiltersProps {
   totalCount?: number;
 }
 
-export function VendorFilters({ initialParams, onChange, totalCount }: VendorFiltersProps) {
+export function VendorFilters({ initialParams, onChange }: VendorFiltersProps) {
   const [search, setSearch] = useState(initialParams?.search || '');
   const [categories, setCategories] = useState<VendorCategory[]>(initialParams?.categories || []);
   const [statuses, setStatuses] = useState<VendorStatus[]>(initialParams?.statuses || []);

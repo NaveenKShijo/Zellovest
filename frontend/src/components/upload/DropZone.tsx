@@ -19,7 +19,7 @@ export function DropZone({
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
-  const validateFiles = (files: File[]): File[] => {
+  const validateFiles = useCallback((files: File[]): File[] => {
     const validFiles: File[] = [];
     const errors: string[] = [];
 
@@ -42,7 +42,7 @@ export function DropZone({
     }
 
     return validFiles;
-  };
+  }, [maxSizeMB]);
 
   const handleFiles = useCallback(
     (files: FileList | File[]) => {
@@ -56,7 +56,7 @@ export function DropZone({
         onFilesSelect(validFiles);
       }
     },
-    [onFilesSelect, maxFiles]
+    [onFilesSelect, maxFiles, validateFiles]
   );
 
   const handleDragOver = useCallback((e: React.DragEvent) => {

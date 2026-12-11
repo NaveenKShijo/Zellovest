@@ -45,6 +45,7 @@ from zellovest_shared.db.transact import (
     InvoiceLineItem,
     PurchaseOrder,
 )
+from zellovest_shared.demo import demo_enabled
 from zellovest_shared.logging_conf import get_logger
 from zellovest_shared.pricing import to_decimal
 
@@ -79,6 +80,10 @@ def _safe_rag_search(
     limit: int = 4,
 ) -> list[dict[str, Any]]:
     """Run hybrid RAG retrieval without raising when Qdrant/Voyage is unavailable."""
+    # The demo starts with structured sample evidence and no search index.
+    # Avoid loading embedding models or contacting providers on every reset.
+    if demo_enabled():
+        return []
     try:
         from zellovest_shared.rag import search_documents
 

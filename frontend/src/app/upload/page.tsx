@@ -6,6 +6,7 @@ import { DropZone } from '@/components/upload/DropZone';
 import { UploadQueue } from '@/components/upload/UploadQueue';
 import { useApi, UploadLease } from '@/lib/api';
 import { invalidateDocumentLists } from '@/lib/documentDataCache';
+import { useAuth } from '@/contexts/AuthContext';
 
 // Poll until extraction, classification, and Qdrant indexing reach a
 // terminal upload status. Back off slowly while long-running work continues.
@@ -13,6 +14,7 @@ const POLL_INTERVAL_MS = 3000;
 const POLL_MAX_INTERVAL_MS = 15000;
 
 function UploadPageContent() {
+  const { user } = useAuth();
   const { files, addFile, removeFile, retryFile, clearCompleted, updateFileStatus, setUploadId } = useUpload();
   const api = useApi();
   const [isUploading, setIsUploading] = useState(false);
@@ -210,7 +212,7 @@ function UploadPageContent() {
           Document Upload
         </h1>
         <p style={{ color: 'var(--text-secondary)', fontSize: '13.5px', marginTop: '3px' }}>
-          Upload procurement documents for classification, extraction, and Ask AI research. Processing completes after the document is indexed.
+          {user?.isDemo ? 'Uploads are unavailable in the demo. Open Documents to explore the provided sample files.' : 'Upload procurement documents for classification, extraction, and Ask AI research. Processing completes after the document is indexed.'}
         </p>
       </div>
 
@@ -221,7 +223,7 @@ function UploadPageContent() {
           </h2>
           <DropZone
             onFilesSelect={handleFilesSelect}
-            disabled={isUploading}
+            disabled={isUploading || user?.isDemo}
             maxFiles={10}
             maxSizeMB={50}
           />

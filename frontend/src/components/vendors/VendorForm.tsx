@@ -1,8 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
-import { useRouter } from 'next/navigation';
-import { Vendor, VendorCategory, VendorStatus } from '@/types';
+import { Vendor, VendorCategory } from '@/types';
 
 const CATEGORY_OPTIONS: VendorCategory[] = [
   'CRM & Sales',
@@ -32,7 +31,6 @@ interface VendorFormProps {
 }
 
 export function VendorForm({ initialData, isEditing, onSubmit, onCancel, isSubmitting }: VendorFormProps) {
-  const router = useRouter();
   const [formData, setFormData] = useState<Partial<Vendor>>({
     canonicalName: '',
     domain: '',

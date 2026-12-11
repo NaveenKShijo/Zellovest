@@ -331,6 +331,7 @@ export default function CompliancePage() {
 
       {/* 4. Line-Item Comparison Modal */}
       <LineItemComparisonModal
+        key={selectedItem?.id ?? 'closed'}
         item={selectedItem}
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}

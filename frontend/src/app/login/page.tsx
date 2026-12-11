@@ -5,6 +5,9 @@ import { useRouter } from 'next/navigation';
 import { useAuth } from '@/contexts/AuthContext';
 import { requestInitialSetupLink } from '@/lib/auth';
 
+const DEMO_MODE = process.env.NEXT_PUBLIC_DEMO_MODE === 'true';
+const DEMO_URL = process.env.NEXT_PUBLIC_DEMO_URL || '';
+
 /**
  * Login page: custom email/password sign-in (invite-only onboarding —
  * there is no public signup; members join via an invite link).
@@ -15,7 +18,7 @@ import { requestInitialSetupLink } from '@/lib/auth';
  */
 export default function LoginPage() {
   const router = useRouter();
-  const { login, isLoggingIn, error } = useAuth();
+  const { login, loginDemo, isLoggingIn, error } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -24,6 +27,7 @@ export default function LoginPage() {
   const [setupBusy, setSetupBusy] = useState(false);
 
   useEffect(() => {
+    if (DEMO_MODE) return;
     let cancelled = false;
     fetch(`${process.env.NEXT_PUBLIC_API_BASE || '/api'}/v1/auth/setup/status`, { cache: 'no-store' })
       .then((response) => response.ok ? response.json() as Promise<{ available: boolean }> : null)
@@ -48,6 +52,11 @@ export default function LoginPage() {
     e.preventDefault();
     const ok = await login(email.trim(), password);
     if (ok) router.replace('/');
+  };
+
+  /** Start a temporary demo session without asking for credentials. */
+  const onStartDemo = async () => {
+    if (await loginDemo()) router.replace('/');
   };
 
   return (
@@ -119,7 +128,7 @@ export default function LoginPage() {
           Welcome to Zellovest
         </h1>
         <p style={{ fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.5, marginBottom: '24px' }}>
-          Sign in with your procurement account to continue.
+          {DEMO_MODE ? 'Explore a sample procurement workspace. No account required.' : 'Sign in with your procurement account to continue.'}
         </p>
 
         {error && (
@@ -142,7 +151,16 @@ export default function LoginPage() {
           </div>
         )}
 
-        <form onSubmit={onSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px', textAlign: 'left' }}>
+        {DEMO_MODE ? (
+          <button
+            type="button"
+            onClick={onStartDemo}
+            disabled={isLoggingIn}
+            style={{ width: '100%', padding: '13px 16px', borderRadius: 'var(--radius-md)', backgroundColor: 'var(--color-brand)', color: '#FFFFFF', fontSize: '14px', fontWeight: 700, cursor: isLoggingIn ? 'wait' : 'pointer' }}
+          >
+            {isLoggingIn ? 'Opening demo…' : 'Explore the demo'}
+          </button>
+        ) : <form onSubmit={onSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px', textAlign: 'left' }}>
           <label style={{ fontSize: '12px', fontWeight: 700, color: 'var(--text-primary)' }}>
             Work email
             <input
@@ -224,9 +242,9 @@ export default function LoginPage() {
           >
             {isLoggingIn ? 'Signing in…' : 'Sign in'}
           </button>
-        </form>
+        </form>}
 
-        {setupAvailable ? (
+        {!DEMO_MODE && (setupAvailable ? (
           <div style={{ marginTop: '18px' }}>
             <button type="button" onClick={onRequestSetup} disabled={setupBusy} style={{ color: 'var(--color-brand)', fontWeight: 700, fontSize: '12.5px', background: 'transparent', cursor: setupBusy ? 'wait' : 'pointer' }}>
               {setupBusy ? 'Sending setup link…' : 'Set up this Zellovest workspace'}
@@ -236,6 +254,14 @@ export default function LoginPage() {
         ) : (
           <p style={{ marginTop: '18px', fontSize: '12.5px', color: 'var(--text-secondary)' }}>
             New to the team? Ask a member for an invite link.
+          </p>
+        ))}
+
+        {!DEMO_MODE && DEMO_URL && (
+          <p style={{ marginTop: '18px', fontSize: '13px' }}>
+            <a href={DEMO_URL} style={{ color: 'var(--color-brand)', fontWeight: 700 }}>
+              Explore the demo
+            </a>
           </p>
         )}
 
@@ -249,7 +275,7 @@ export default function LoginPage() {
             lineHeight: 1.5,
           }}
         >
-          Protected by local authentication · Authorized procurement team members only.
+          {DEMO_MODE ? 'Sample data is shared with other visitors and resets daily.' : 'Protected by local authentication · Authorized procurement team members only.'}
         </p>
       </div>
     </div>
