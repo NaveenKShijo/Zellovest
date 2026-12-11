@@ -94,6 +94,12 @@ connections and file uploads are disabled. The two sample documents can be
 viewed without a cloud storage account. Spend alerts and seat forecasts are
 provided as sample results; new cloud scans and model runs are disabled.
 
+On the VM, start the production Traefik service first and verify that its
+`zellovest-proxy` Docker network exists. Point the DNS A record for
+`demo.zellovest.site` at the VM's public IPv4 address, and allow inbound TCP
+ports 80 and 443 in the cloud and host firewalls. Traefik uses port 80 to
+obtain the HTTPS certificate.
+
 From `backend/`, create a demo-only environment file with fresh secrets:
 
 ```bash
@@ -117,10 +123,20 @@ PY
 docker compose --env-file .env.demo -f docker-compose.demo.yml up --build -d
 ```
 
-Open `http://localhost:3002`. The demo is bound to loopback so it can be
-placed behind an HTTPS reverse proxy on a separate demo hostname. Configure
-the proxy's client IP handling and rate limits before making it public; the
-included gateway also limits requests. Run the public demo with its own cloud
+Open `https://demo.zellovest.site` after DNS resolves and Traefik has issued
+the certificate. On the VM itself, `http://localhost:3002` is also available.
+The demo gateway trusts forwarded client addresses from the `traefik` container
+on the shared proxy network so its rate limits apply per visitor. Nginx resolves
+that container's address at startup; if Traefik is recreated with a different
+address, restart the demo gateway. If a CDN or load balancer sits in front of
+Traefik, configure Traefik to trust forwarded headers only from that proxy so
+the gateway receives the visitor's address:
+
+```bash
+docker compose --env-file .env.demo -f docker-compose.demo.yml restart gateway
+```
+
+Run the public demo with its own cloud
 identity that cannot access developer or customer resources, and block access
 to host cloud credentials from the containers. Use separate, restricted demo-provider
 credentials if AI answers are desired: add `DEMO_GROQ_API_KEY` or
